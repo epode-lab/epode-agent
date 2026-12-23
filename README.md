@@ -4,17 +4,22 @@ An agent harness for Epode chat models and any model behind an OpenAI-compatible
 
 ```bash
 pip install -e ".[docx]"
-epode-agent "Fix the failing tests" --workspace ./myproject --url http://127.0.0.1:8000/v1 --model my-model --profile native --diff
-epode-agent -i --workspace ./notes --confirm write,exec          # interactive; asks before each write or command
-epode-agent "Update the three service configs and write CHANGES.md" --workspace ./deploy --team
+epode-agent "Where is the retry limit set, and what is it?" --workspace ./myproject --url http://127.0.0.1:8000/v1 --model my-model   # read-only
+epode-agent "Fix the failing tests" --workspace ./myproject --allow read,write,exec --profile native --diff
+epode-agent -i --workspace ./notes --allow read,write,exec --confirm write,exec     # interactive; asks before each write or command
+epode-agent "Update the three service configs and write CHANGES.md" --workspace ./deploy --allow read,write --team
 epode-agent bench --n 20 --out results/my_model                  # the verifiable task suite
 ```
+
+By default the agent can only read: list, read and search the workspace, and calculate. Changing files needs `--allow read,write`;
+running Python or shell commands needs `exec` as well. See [Permissions and isolation](#permissions-and-isolation) before turning
+`exec` on.
 
 ```python
 from epode_agent import Agent, ChatClient, Team, default_toolbox
 
 client = ChatClient("http://127.0.0.1:8000/v1", "my-model", profile="qwen")
-tools = default_toolbox("./myproject")                 # file, document, shell, Python, calculator and plan tools
+tools = default_toolbox("./myproject", allow=("read", "write", "exec"))   # the default is allow=("read",)
 result = Agent(client, tools).run("Rename parse_cfg to parse_config everywhere and run the tests")
 print(result.answer, result.changed_files)
 print(tools.workspace.diff())                          # every change as a unified diff; tools.workspace.undo() reverts
@@ -33,7 +38,9 @@ Team(client, tools).run("Three independent edits ... then summarise")   # a lead
 | net | `fetch_url` (off unless enabled, optional host allow-list) |
 | agent | `delegate` (in team mode) |
 
-`--allow` turns kinds on, and `--confirm` asks before each call of a kind. New tools are one decorator:
+Only `read` is on by default, on the command line and in the Python API (`Policy()`, `Toolbox(...)`, `default_toolbox(...)`).
+`--allow` (or `allow=`) turns kinds on, and `--confirm` asks before each call of a kind. The model is only shown the tools of the
+enabled kinds, and a call to any other tool is refused. New tools are one decorator:
 
 ```python
 from epode_agent import tool
@@ -42,6 +49,20 @@ from epode_agent import tool
 def price(product, currency="EUR"):
     ...
 ```
+
+### Permissions and isolation
+
+What is enforced, and what is not:
+
+| | Enforced by the harness | Not enforced |
+|---|---|---|
+| File tools (`read`, `write`) | Every path, symbolic links included, is resolved inside the workspace and refused outside it. Writes are atomic and journaled, so `diff()` and `undo()` cover them; deleted files go to a trash folder. | — |
+| `python`, `run_command` (`exec`) | Off by default. A fresh process started in the workspace, a time limit, and an environment cut down to `PATH`, `HOME`, the locale, `TMPDIR` and `VIRTUAL_ENV`, so API keys in the environment are not passed on. | **Everything else.** The process has your own rights: it can read and write files outside the workspace, start programs and use the network. The path checks and the undo journal do not cover what a command does. |
+| `fetch_url` (`net`) | Off by default. Only http(s); an optional host allow-list. | Without an allow-list it reaches any address your machine can reach, local and private ones included. |
+
+So the `exec` tools are a convenience for work you would run yourself; they are not a sandbox. For untrusted tasks, documents or
+models, run the agent in a container or VM that holds nothing of value, and give it only the workspace. Container-level isolation
+inside the harness is on the [roadmap](docs/ROADMAP.md).
 
 **Guards against the usual agent mistakes:**
 
@@ -91,7 +112,7 @@ def price(product, currency="EUR"):
 
 The tests check every checker on many seeds: the untouched workspace must fail and the reference solution must pass. The default suite leaves out the two long families, so it fits a 4K-token model; name them with `--families` to measure long-context reasoning.
 
-`epode-agent bench` runs a suite in parallel, one temporary workspace per task. It reports the pass rate per family, steps, calls, tool errors, unreadable calls and time, and saves every trajectory as a training row (OpenAI messages + tools) together with the checker's verdict. Evaluation uses seeds from 0 and training uses seeds from 100,000, so the two never overlap.
+`epode-agent bench` runs a suite in parallel, one temporary workspace per task, with exactly the tool kinds each task names. It reports the pass rate per family, steps, calls, tool errors, unreadable calls and time, and saves every trajectory as a training row (OpenAI messages + tools) together with the checker's verdict. Runs that ended because the server could not be reached or refused the request are counted apart from failed tasks (`run_errors`); with any of them the report says `complete: false` and the command exits with status 2. Evaluation uses seeds from 0 and training uses seeds from 100,000, so the two never overlap.
 
 ### Results
 
@@ -130,7 +151,7 @@ pip install pytest -e ".[docx]"
 pytest -q
 ```
 
-58 tests, CPU only, no server. Scripted models drive the loop, parallel calls, recovery, context fitting, delegation and the command line. Every tool and every task checker is exercised.
+64 tests, CPU only, no server. Scripted models drive the loop, parallel calls, recovery, context fitting, delegation and the command line. Every tool and every task checker is exercised.
 
 ## Licence
 

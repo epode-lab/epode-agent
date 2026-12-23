@@ -49,7 +49,7 @@ def main():
     ap.add_argument("--keep-failed", action="store_true")
     a = ap.parse_args()
     *inputs, out = a.files
-    tb = default_toolbox(tempfile.mkdtemp())
+    tb = default_toolbox(tempfile.mkdtemp(), allow=("read", "write", "exec"))      # only the schemas are used: nothing runs here
     compact = {s["function"]["name"]: s for s in tb.schemas(compact=True)}
     n = collections.Counter()
     seen = set()

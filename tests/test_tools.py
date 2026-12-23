@@ -6,8 +6,11 @@ import pytest
 
 from epode_agent import READ_ONLY, Policy, Toolbox, Workspace, calculator, default_toolbox, doc_tools, tool
 
+FULL = ("read", "write", "exec")
+
 
 def tb_for(tmp_path, **kw):
+    kw.setdefault("allow", FULL)
     return default_toolbox(str(tmp_path), **kw)
 
 
@@ -61,6 +64,36 @@ def test_policy_blocks_kinds_and_asks(tmp_path):
     tb2 = tb_for(tmp_path, confirm=("write",), ask=lambda n, k, a: asked.append(n) or False)
     assert "declined" in call(tb2, "write_file", path="a.txt", content="x").text and asked == ["write_file"]
     assert READ_ONLY.allow == ("read",) and isinstance(Policy(), Policy)
+
+
+def test_defaults_allow_reading_only(tmp_path):
+    """Nothing but `read` runs unless the caller names more: Policy(), Toolbox(...) and default_toolbox(...) all start read-only."""
+    assert Policy().allow == ("read",)
+    (tmp_path / "a.txt").write_text("one\n")
+    tb = default_toolbox(str(tmp_path))
+    assert {s["function"]["name"] for s in tb.schemas()} == {"read_file", "list_files", "grep", "show_changes", "outline", "read_docx",
+                                                             "calculator", "update_plan"}
+    assert call(tb, "read_file", path="a.txt").ok and call(tb, "calculator", expression="2+2").text == "4"
+    for name, args in (("write_file", dict(path="b.txt", content="x")), ("edit_file", dict(path="a.txt", old_text="one", new_text="two")),
+                       ("delete_file", dict(path="a.txt")), ("run_command", dict(command="touch c.txt")), ("python", dict(code="print(1)"))):
+        r = tb.call(name, args)
+        assert not r.ok and "permission denied" in r.text, name
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.txt"] and (tmp_path / "a.txt").read_text() == "one\n"
+
+    @tool("Run something.", kind="exec")
+    def run_it():
+        return "ran"
+    assert "permission denied" in Toolbox([run_it]).call("run_it").text                      # a bare Toolbox is read-only too
+    assert Toolbox([run_it], Policy(allow=("read", "exec"))).call("run_it").text == "ran"
+    with pytest.raises(ValueError, match="unknown tool kind"):
+        Policy(allow=("read", "all"))
+
+
+def test_exec_environment_drops_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "placeholder-not-a-key")
+    tb = tb_for(tmp_path)
+    assert call(tb, "python", code="import os\nprint('OPENAI_API_KEY' in os.environ)").text == "False"
+    assert call(tb, "run_command", command="echo ${OPENAI_API_KEY:-unset}").text == "unset"
 
 
 # ------------------------------------------------------------------ files
@@ -138,7 +171,7 @@ DOC = "# T\n\nintro\n\n## Usage\n\nold usage\n\n### Detail\n\nd\n\n## License\n\
 
 def test_markdown_sections(tmp_path):
     ws = Workspace(str(tmp_path))
-    tb = Toolbox(doc_tools(ws))
+    tb = Toolbox(doc_tools(ws), Policy(allow=("read", "write")))
     (tmp_path / "R.md").write_text(DOC)
     o = tb.call("outline", {"path": "R.md"}).text
     assert "L5\t## Usage" in o and "L9\t### Detail" in o
@@ -157,7 +190,7 @@ def test_docx_roundtrip(tmp_path):
     d.add_heading("Report", 1)
     d.add_paragraph("Revenue grew 5% in Q3.")
     d.save(tmp_path / "r.docx")
-    tb = default_toolbox(str(tmp_path))
+    tb = tb_for(tmp_path)
     assert "Revenue grew 5% in Q3." in tb.call("read_docx", {"path": "r.docx"}).text
     assert tb.call("edit_docx", {"path": "r.docx", "old_text": "5%", "new_text": "7%"}).ok
     assert "7%" in tb.call("read_docx", {"path": "r.docx"}).text

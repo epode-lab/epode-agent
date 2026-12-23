@@ -59,7 +59,7 @@ def main():
     ds = load_dataset("openai/gsm8k", "main", split="test").select(range(a.n))
     probs = [(r["question"], r["answer"].split("####")[-1].strip().replace(",", "")) for r in ds]
     client = ChatClient(a.url, a.model, profile=a.profile, max_tokens=768)
-    tb = default_toolbox(python_timeout=10)
+    tb = default_toolbox(python_timeout=10, allow=("read", "exec"))             # the python tool is the point of this evaluation
     suffix = "\n\nGive the final answer as a number at the end."
 
     def direct(p):

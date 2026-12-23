@@ -4,9 +4,11 @@ A tool is a Python function plus a JSON-schema description. Every tool has a *ki
 
   read   reads the workspace or computes something (never changes state)
   write  changes files in the workspace (every change is journaled and can be undone)
-  exec   runs code or shell commands
+  exec   runs code or shell commands (a subprocess with the user's own rights: not confined to the workspace, not a sandbox)
   net    reaches the network
   agent  starts another agent (multi-agent delegation)
+
+Only `read` is allowed by default. A policy that allows `exec` gives the model everything the user account can do.
 
 `Toolbox.call` never raises: unknown tools, bad JSON, missing or mistyped arguments, refused permissions, time-outs and exceptions all
 come back as an error text the model can read and recover from. Long outputs are cut in the middle (head and tail kept) so one
@@ -100,11 +102,18 @@ def tool(description, kind="read", name=None, **params):
 
 @dataclass
 class Policy:
-    """Which tool kinds may run. `ask(tool_name, kind, arguments) -> bool` is consulted for the kinds in `confirm` (for example an
-    interactive prompt); without it those calls are refused."""
-    allow: Iterable[str] = ("read", "write", "exec", "agent")
+    """Which tool kinds may run. The default allows reading only: writing, running code, the network and delegation have to be named.
+    `ask(tool_name, kind, arguments) -> bool` is consulted for the kinds in `confirm` (for example an interactive prompt); without it
+    those calls are refused."""
+    allow: Iterable[str] = ("read",)
     confirm: Iterable[str] = ()
     ask: Optional[Callable[[str, str, dict], bool]] = None
+
+    def __post_init__(self):
+        self.allow, self.confirm = tuple(self.allow), tuple(self.confirm)
+        unknown = [k for k in self.allow + self.confirm if k not in KINDS]
+        if unknown:
+            raise ValueError(f"unknown tool kind(s) {', '.join(map(repr, unknown))}; the kinds are {', '.join(KINDS)}")
 
     def check(self, t: Tool, args: dict) -> Optional[str]:
         if t.kind not in set(self.allow):

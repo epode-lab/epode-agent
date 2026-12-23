@@ -1,7 +1,7 @@
 [project]
 name = "epode-agent"
-version = "0.2.0"
-description = "Agent runtime for Epode chat models: tool calling over an OpenAI-compatible server, with sandboxed Python, a calculator and read-only workspace tools"
+dynamic = ["version"]
+description = "Agent harness for Epode chat models and any OpenAI-compatible server: workspace file and document tools with undo, shell and Python tools (opt-in, not sandboxed), multi-agent teams, verifiable task environments"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 authors = [{name = "Yin Li"}]
@@ -27,3 +27,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["epode_agent", "epode_agent.tools", "epode_agent.envs"]
+
+[tool.setuptools.dynamic]
+version = {attr = "epode_agent._version.__version__"}

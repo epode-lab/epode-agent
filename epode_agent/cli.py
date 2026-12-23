@@ -4,7 +4,10 @@
   epode-agent -i [--workspace DIR] ...                     interactive session; each message continues the conversation
   epode-agent bench [--families a,b] [--n 10] [--out DIR]  run the verifiable task suite
 
-Tools are limited by --allow (default read,write,exec); --confirm write,exec asks before each such call.
+Tools are limited by --allow. The default is read: the agent can list, read and search the workspace and calculate, and nothing else.
+--allow read,write lets it change workspace files (journaled; --diff shows the changes); adding exec lets it run Python and shell
+commands, which run with your own rights and are not sandboxed; net (with --web) lets it fetch URLs. --confirm write,exec asks
+before each such call.
 """
 from __future__ import annotations
 
@@ -16,7 +19,7 @@ import sys
 from .agent import Agent
 from .client import PROFILES, ChatClient
 from .multi import Team
-from .tools import default_toolbox
+from .tools import KINDS, default_toolbox
 
 
 def _printer(quiet):
@@ -68,7 +71,7 @@ def main(argv=None):
     ap.add_argument("task", nargs="?")
     ap.add_argument("-i", "--interactive", action="store_true")
     ap.add_argument("--workspace", default=None, help="folder the agent works in (file, document and shell tools)")
-    ap.add_argument("--allow", default="read,write,exec", help="enabled tool kinds: read, write, exec, net")
+    ap.add_argument("--allow", default="read", help="enabled tool kinds, comma-separated: read (default), write, exec, net")
     ap.add_argument("--confirm", default="", help="tool kinds that need a yes before each call, e.g. write,exec")
     ap.add_argument("--web", action="store_true", help="add the fetch_url tool (kind net; also add net to --allow)")
     ap.add_argument("--trace", default=None, help="append every event to this JSONL file")
@@ -78,8 +81,18 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not a.task and not a.interactive:
         ap.error("give a task or use -i")
-    allow = tuple(x for x in a.allow.split(",") if x)
-    tb = default_toolbox(a.workspace, allow=allow, web=a.web, confirm=tuple(x for x in a.confirm.split(",") if x), ask=_ask)
+    allow = tuple(x.strip() for x in a.allow.split(",") if x.strip())
+    confirm = tuple(x.strip() for x in a.confirm.split(",") if x.strip())
+    bad = [k for k in allow + confirm if k not in KINDS]
+    if bad:
+        ap.error(f"unknown tool kind(s) {', '.join(bad)}; the kinds are {', '.join(KINDS)}")
+    tb = default_toolbox(a.workspace, allow=allow, web=a.web, confirm=confirm, ask=_ask)
+    if not a.quiet:
+        off = [k for k in ("write", "exec") if k not in allow]
+        note = f"; {' and '.join(off)} tools are off (enable with --allow {','.join(('read',) + tuple(off))})" if off else ""
+        print(f"tool kinds enabled: {', '.join(allow) or 'none'}{note}", file=sys.stderr)
+        if "exec" in allow:
+            print("exec tools run commands with your own rights and are not sandboxed", file=sys.stderr)
     client = _client(a)
     show = _printer(a.quiet)
 
@@ -124,6 +137,7 @@ def bench(argv):
     ap.add_argument("--seed0", type=int, default=0)
     ap.add_argument("--workers", type=int, default=16, help="tasks run in parallel")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--allow-errors", action="store_true", help="exit with status 0 even if runs ended in a model or harness error")
     _common(ap)
     a = ap.parse_args(argv)
     client = _client(a)
@@ -138,4 +152,9 @@ def bench(argv):
     rep.pop("records", None)
     rep["client_usage"] = client.stats()
     print(json.dumps(rep, indent=1))
+    if not rep["complete"]:      # runs lost to the server or to the harness are not failures of the model: the pass rate is not a result
+        o = rep["overall"]
+        print(f"NOT COMPLETE: {o.get('run_errors', 0)} run(s) ended in a model error, {o.get('harness_errors', 0)} in a harness error",
+              file=sys.stderr)
+        return 0 if a.allow_errors else 2
     return 0

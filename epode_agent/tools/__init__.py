@@ -14,11 +14,13 @@ def make_files(root, writable=False):
     return Workspace(root).tools(writable)
 
 
-def default_toolbox(workspace: Optional[str] = None, allow: Iterable[str] = ("read", "write", "exec"), python_timeout: int = 20,
+def default_toolbox(workspace: Optional[str] = None, allow: Iterable[str] = ("read",), python_timeout: int = 20,
                     shell: bool = True, docs: bool = True, web: bool = False, notes: bool = True, confirm: Iterable[str] = (),
                     ask=None, max_output_chars: int = 8000) -> Toolbox:
     """python + calculator, and with a workspace: file tools, document tools and run_command. `allow` lists the enabled tool kinds
-    (read, write, exec, net, agent); only their tools are shown to the model. toolbox.workspace is the Workspace (or None)."""
+    (read, write, exec, net, agent); only their tools are shown to the model and only they can run. The default is read-only: pass
+    allow=("read", "write") to let the agent change workspace files and add "exec" to let it run Python and shell commands, which
+    are not sandboxed (tools/run.py). toolbox.workspace is the Workspace (or None)."""
     allow = tuple(allow)
     ws = Workspace(workspace) if workspace else None
     ts = []

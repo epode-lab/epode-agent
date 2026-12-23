@@ -2,6 +2,8 @@
 
 Each task runs in its own temporary workspace (created from the task's files, deleted afterwards unless keep=True). The report has the
 pass rate per family and overall, the mean steps, tool calls, tool errors, unreadable calls and seconds, and every task's record.
+Runs that ended in a model error (server unreachable or request refused) or a harness error are counted apart (run_errors,
+harness_errors); with any of them the report has complete = false and `epode-agent bench` exits with status 2.
 With out_dir, every trajectory is saved as a training row (export.to_row) with the checker's verdict, so passing runs of a strong
 model become supervised data and the checker doubles as an RL reward.
 """
@@ -57,11 +59,16 @@ def summarise(recs: List[dict]) -> dict:
         return dict(n=n, passed=sum(r["passed"] for r in rs), pass_rate=round(100 * sum(r["passed"] for r in rs) / n, 1),
                     steps=mean("steps"), calls=mean("calls"), tool_errors=mean("tool_errors"), format_errors=mean("format_errors"),
                     seconds=mean("seconds"), harness_errors=sum(1 for r in rs if str(r.get("detail", "")).startswith("harness error")),
+                    run_errors=sum(1 for r in rs if r.get("stopped") == "error"),
                     stopped={s: sum(1 for r in rs if r.get("stopped") == s) for s in sorted({r.get("stopped") for r in rs if r.get("stopped")})})
     fams = sorted({r["family"] for r in recs})
     by = {f: agg([r for r in recs if r["family"] == f]) for f in fams}
     macro = round(sum(v["pass_rate"] for v in by.values()) / len(by), 1) if by else 0.0
-    return dict(overall=agg(recs), macro_pass_rate=macro, by_family=by)
+    overall = agg(recs)
+    # complete: every run ended by the model's own doing. A run that ended in a model error (the server could not be reached or refused
+    # the request) or a harness error counts as not passed, but it says nothing about the model, so the report is marked incomplete.
+    complete = bool(recs) and not overall.get("run_errors") and not overall.get("harness_errors")
+    return dict(complete=complete, overall=overall, macro_pass_rate=macro, by_family=by)
 
 
 def run_bench(tasks: List[Task], make_agent: Callable, workers: int = 8, out_dir: Optional[str] = None, keep: bool = False,

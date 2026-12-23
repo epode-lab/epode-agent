@@ -1,7 +1,15 @@
 """Tools that run things: Python, shell commands, a calculator, a web fetcher, and a scratch plan.
 
-`python` and `run_command` run in the workspace folder (so they see the files the agent edits) in a fresh process with a time limit
-and a minimal environment. They are not a security boundary: run agents that handle untrusted input inside a container or VM.
+`python` and `run_command` start in the workspace folder (so they see the files the agent edits) in a fresh process with a time limit
+and an environment cut down to PATH, HOME, the locale, TMPDIR and VIRTUAL_ENV (API keys and other variables are not passed on).
+
+That is all the isolation there is. The process has the user's own rights: it can read and write any file the user can, outside the
+workspace too, start other programs and use the network. The path checks and the undo journal of the file tools do not apply to what
+a command does. These tools are therefore off unless the policy allows the kind "exec", and an agent that works on untrusted input,
+or runs a model you do not trust, belongs in a container or VM with nothing of value mounted.
+
+`fetch_url` (kind "net", off unless enabled) fetches any http(s) address the machine can reach, local and private ones included,
+unless allow_hosts lists the hosts it may use.
 """
 from __future__ import annotations
 
@@ -16,6 +24,7 @@ import sys
 import tempfile
 import urllib.request
 
+from .._version import __version__
 from .base import tool
 
 SAFE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
@@ -119,7 +128,7 @@ def make_fetch(max_chars=12000, timeout=20, allow_hosts=None):
         host = re.sub(r"^https?://([^/:]+).*$", r"\1", url).lower()
         if allow_hosts is not None and not any(host == h or host.endswith("." + h) for h in allow_hosts):
             return f"error: {host} is not in the allowed hosts"
-        rq = urllib.request.Request(url, headers={"User-Agent": "epode-agent/0.2"})
+        rq = urllib.request.Request(url, headers={"User-Agent": f"epode-agent/{__version__}"})
         with urllib.request.urlopen(rq, timeout=timeout) as r:
             raw = r.read(2_000_000)
             ctype = r.headers.get("Content-Type", "")

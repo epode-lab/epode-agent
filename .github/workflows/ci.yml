@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -12,33 +13,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Lint, compile check, CPU tests on Python 3.10 and 3.12, and on a release tag the tag-equals-version check: the workflow shared by
+# the Epode repositories (https://github.com/epode-lab/.github/blob/main/.github/workflows/python-ci.yml).
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - run: python -m pip install "ruff>=0.6"
-      - name: Lint (rules in pyproject.toml)
-        run: ruff check .
-      - name: Every file compiles
-        run: python -m compileall -q .
-
-  test:
-    # The agent loop, recovery, context fitting, delegation, CLI, every tool and every task checker, on CPU (no server).
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.12"]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-      - run: python -m pip install "pytest>=8" -e ".[docx]"
-      - run: python -m pytest -q tests
+  ci:
+    # The agent loop, recovery, context fitting, delegation, CLI, permissions, every tool and every task checker, on CPU (no server).
+    uses: epode-lab/.github/.github/workflows/python-ci.yml@main
+    with:
+      install: python -m pip install "pytest>=8" -e ".[docx]"
+      check-imports: docx
+      version-command: python -c "exec(open('epode_agent/_version.py').read()); print(__version__)"

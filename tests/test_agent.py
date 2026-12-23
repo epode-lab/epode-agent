@@ -19,6 +19,8 @@ from epode_agent import (
 )
 from epode_agent.client import PROFILES, Profile
 
+FULL = ("read", "write", "exec")
+
 
 def tc(name, args, cid="c1"):
     return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
@@ -95,11 +97,11 @@ def test_length_cut_reply_is_continued():
 
 def test_code_blocks_and_profiles():
     m = ScriptedModel([{"content": "I will compute.\n```python\nprint(6 * 7)\n```"}, "The answer is 42."], profile="odyssey-r003")
-    r = Agent(m, default_toolbox()).run("6*7?")
+    r = Agent(m, default_toolbox(allow=FULL)).run("6*7?")
     assert r.answer == "The answer is 42." and r.calls == 1
     assert m.seen[0][1] is None and m.seen[0][0][0]["role"] == "user" and "```python" in m.seen[0][0][0]["content"]
     m2 = ScriptedModel([{"content": "```python\nprint(1)\n```"}])
-    r2 = Agent(m2, default_toolbox(), run_code_blocks=False).run("x")
+    r2 = Agent(m2, default_toolbox(allow=FULL), run_code_blocks=False).run("x")
     assert r2.calls == 0 and r2.stopped == "answer"
 
 
@@ -158,7 +160,7 @@ def test_events_and_trace(tmp_path):
 
 
 def test_changed_files_and_export(tmp_path):
-    tb = default_toolbox(str(tmp_path))
+    tb = default_toolbox(str(tmp_path), allow=FULL)
     m = ScriptedModel([calls(("write_file", {"path": "a.txt", "content": "hi\n"})), "wrote it"])
     r = Agent(m, tb).run("write a.txt")
     assert r.changed_files == ["a.txt"]
@@ -169,7 +171,7 @@ def test_changed_files_and_export(tmp_path):
 
 
 def test_team_delegates_in_parallel(tmp_path):
-    tb = default_toolbox(str(tmp_path))
+    tb = default_toolbox(str(tmp_path), allow=FULL)
 
     class Router:
         """Lead: two delegate calls, then an answer. Workers: write their file, then report."""
@@ -206,19 +208,19 @@ def test_cli_one_shot(tmp_path, monkeypatch, capsys):
     from epode_agent import cli
     m = ScriptedModel([calls(("write_file", {"path": "n.txt", "content": "x\n"})), "done"])
     monkeypatch.setattr(cli, "_client", lambda a: m)
-    rc = cli.main(["write n.txt", "--workspace", str(tmp_path), "--diff", "--quiet"])
+    rc = cli.main(["write n.txt", "--workspace", str(tmp_path), "--allow", "read,write", "--diff", "--quiet"])
     out = capsys.readouterr().out
     assert rc == 0 and "done" in out and "+x" in out and (tmp_path / "n.txt").read_text() == "x\n"
 
 
 def test_epode_profile_offers_compact_core_tools(tmp_path):
     m = ScriptedModel(["ok"], profile="epode")
-    Agent(m, default_toolbox(str(tmp_path))).run("x")
+    Agent(m, default_toolbox(str(tmp_path), allow=FULL)).run("x")
     tools = m.seen[0][1]
     names = [t["function"]["name"] for t in tools]
     assert names == ["read_file", "list_files", "grep", "write_file", "edit_file", "run_command", "python"]
     assert len(json.dumps(tools)) < 3200 and all("default" not in json.dumps(t) for t in tools)
-    full = default_toolbox(str(tmp_path)).schemas()
+    full = default_toolbox(str(tmp_path), allow=FULL).schemas()
     assert len(json.dumps(full)) > 2 * len(json.dumps(tools))
 
 
@@ -226,3 +228,70 @@ def test_invented_tool_response_is_not_an_answer():
     m = ScriptedModel(['<tool_response>{"status": "success"}</tool_response>', calls(("calculator", {"expression": "3*3"})), "9"])
     r = Agent(m, Toolbox([calculator])).run("3*3?")
     assert r.answer == "9" and r.format_errors == 1 and "Do not write <tool_response>" in m.seen[1][0][-1]["content"]
+
+
+# ------------------------------------------------------------------ permissions by default, version
+def test_cli_is_read_only_unless_allowed(tmp_path, monkeypatch, capsys):
+    """Without --allow the agent cannot write or run anything: the model is not even offered those tools, and a call is refused."""
+    from epode_agent import cli
+    (tmp_path / "keep.txt").write_text("original\n")
+    script = [calls(("write_file", {"path": "n.txt", "content": "x\n"}), ("run_command", {"command": "touch made_by_shell"}),
+                    ("python", {"code": "open('made_by_python', 'w').write('x')"})), "could not do it"]
+    m = ScriptedModel(script)
+    monkeypatch.setattr(cli, "_client", lambda a: m)
+    rc = cli.main(["write n.txt", "--workspace", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert rc == 0 and sorted(p.name for p in tmp_path.iterdir()) == ["keep.txt"]
+    offered = {t["function"]["name"] for t in m.seen[0][1]}
+    assert not offered & {"write_file", "edit_file", "delete_file", "run_command", "python"} and "read_file" in offered
+    results = [x["content"] for x in m.seen[1][0] if x["role"] == "tool"]
+    assert len(results) == 3 and all("permission denied" in r for r in results)
+    assert "write and exec tools are off" in err and "--allow read,write,exec" in err
+    # exec named explicitly: the commands run, and the user is told they are not sandboxed
+    m2 = ScriptedModel([calls(("run_command", {"command": "touch made_by_shell"})), "done"])
+    monkeypatch.setattr(cli, "_client", lambda a: m2)
+    assert cli.main(["x", "--workspace", str(tmp_path), "--allow", "read,exec"]) == 0 and (tmp_path / "made_by_shell").exists()
+    assert "not sandboxed" in capsys.readouterr().err
+
+
+def test_cli_rejects_unknown_kinds(tmp_path):
+    import pytest
+
+    from epode_agent import cli
+    with pytest.raises(SystemExit) as e:
+        cli.main(["x", "--workspace", str(tmp_path), "--allow", "read,everything"])
+    assert e.value.code == 2
+
+
+def test_version_has_one_source():
+    import os
+    import re
+
+    import epode_agent
+    from epode_agent import _version
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    text = open(os.path.join(root, "pyproject.toml")).read()
+    assert epode_agent.__version__ == _version.__version__ and re.fullmatch(r"\d+\.\d+\.\d+", epode_agent.__version__)
+    assert 'dynamic = ["version"]' in text and "epode_agent._version.__version__" in text
+    assert not re.search(r'(?m)^version\s*=\s*"', text)                 # no second copy of the number to forget
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+        assert version("epode-agent") == epode_agent.__version__         # the installed metadata agrees (when installed)
+    except PackageNotFoundError:
+        pass
+
+
+def test_bench_reports_runs_lost_to_the_server(tmp_path):
+    from epode_agent.client import ModelError
+    from epode_agent.envs import make_suite, run_bench
+
+    class Down:
+        profile = PROFILES["native"]
+
+        def __call__(self, messages, tools=None, **k):
+            raise ModelError("HTTP 503: no server")
+    tasks = make_suite(["no_tool"], 2, 0)
+    rep = run_bench(tasks, lambda tb, task: Agent(Down(), tb), workers=2, progress=False)
+    assert rep["complete"] is False and rep["overall"]["run_errors"] == 2 and rep["overall"]["passed"] == 0
+    ok = run_bench(tasks, lambda tb, task: Agent(ScriptedModel(["(no answer)"]), tb), workers=2, progress=False)
+    assert ok["complete"] is True and ok["overall"]["run_errors"] == 0
