@@ -148,7 +148,7 @@ def bench(argv):
             return Team(client, tb, lead_steps=a.steps).lead()
         return Agent(client, tb, max_steps=a.steps)
 
-    rep = run_bench(tasks, make, workers=a.workers, out_dir=a.out)
+    rep = run_bench(tasks, make, workers=a.workers, out_dir=a.out, model=a.model)
     rep.pop("records", None)
     rep["client_usage"] = client.stats()
     print(json.dumps(rep, indent=1))

@@ -101,3 +101,35 @@ def test_logic_checker_reads_the_final_line():
         if t.meta["question"] == "order" and people > 2:
             wrong = ", ".join(reversed(right.split(", ")))
             assert not t.check("", reasoning + wrong)[0]
+
+
+def test_bench_writes_an_evaluation_report(tmp_path):
+    """The bench output folder holds scores.json in the evaluation-result format (one task per family), and samples.jsonl with the
+    per-run marks, so that agent runs are read by the same tools as chat runs."""
+    import json
+    import os
+
+    from epode_agent import Agent, ScriptedModel
+    from epode_agent.client import ModelError
+    from epode_agent.envs import make_suite, run_bench
+
+    class Down:
+        profile = None
+
+        def __call__(self, messages, tools=None, **k):
+            raise ModelError("HTTP 503: no server")
+    tasks = make_suite(["no_tool", "config_edit"], 2, 0)
+    make = lambda tb, task: Agent(Down() if task.family == "config_edit" else ScriptedModel(["(no answer)"]), tb, profile="native")  # noqa: E731
+    run_bench(tasks, make, workers=2, out_dir=str(tmp_path), progress=False, model="scripted")
+    rep = json.load(open(tmp_path / "scores.json"))
+    assert rep["schema"] == "epode.eval.result/1" and rep["harness"]["name"] == "epode-agent" and rep["model"] == "scripted"
+    assert set(rep["tasks"]) == {"agent_no_tool", "agent_config_edit"} and rep["incomplete"] == ["agent_config_edit"]
+    assert rep["tasks"]["agent_config_edit"]["outcomes"]["server_error"] == 2 and rep["status"] == "incomplete"
+    assert rep["result_class"] == "experimental" and sum(rep["outcomes"].values()) == 4
+    rows = [json.loads(line) for line in open(tmp_path / "samples.jsonl")]
+    assert len(rows) == 4 and {r["task"] for r in rows} == set(rep["tasks"]) and all(set(r) >= {"task", "i", "ok", "outcome"} for r in rows)
+    specs = os.environ.get("EPODE_SPECS")
+    if specs:
+        import jsonschema
+        schema = json.load(open(os.path.join(specs, "schemas", "eval-result-1.schema.json")))
+        assert [e.message for e in jsonschema.Draft202012Validator(schema).iter_errors(rep)] == []

@@ -4,6 +4,8 @@ Each task runs in its own temporary workspace (created from the task's files, de
 pass rate per family and overall, the mean steps, tool calls, tool errors, unreadable calls and seconds, and every task's record.
 Runs that ended in a model error (server unreachable or request refused) or a harness error are counted apart (run_errors,
 harness_errors); with any of them the report has complete = false and `epode-agent bench` exits with status 2.
+With out_dir the runs are also written as an evaluation report (scores.json, epode.eval.result/1, one task per family) with
+samples.jsonl, so that `epode-eval report` and `epode-eval compare` read agent runs like chat runs.
 With out_dir, every trajectory is saved as a training row (export.to_row) with the checker's verdict, so passing runs of a strong
 model become supervised data and the checker doubles as an RL reward.
 """
@@ -71,8 +73,50 @@ def summarise(recs: List[dict]) -> dict:
     return dict(complete=complete, overall=overall, macro_pass_rate=macro, by_family=by)
 
 
+OUTCOMES = ("correct", "wrong", "refused", "empty", "timeout", "server_error", "scorer_error", "unscored")
+
+
+def outcome(rec: dict) -> str:
+    """The evaluation-result outcome of one task run: passed -> correct; ended in a model error -> server_error (no answer to judge);
+    a harness error -> scorer_error; anything else -> wrong (or empty when the agent gave no answer)."""
+    if rec.get("passed"):
+        return "correct"
+    if str(rec.get("detail", "")).startswith("harness error"):
+        return "scorer_error"
+    if rec.get("stopped") == "error":
+        return "timeout" if "timed out" in str(rec.get("error", "")).lower() else "server_error"
+    return "wrong" if (rec.get("answer") or "").strip() else "empty"
+
+
+def eval_result(rep: dict, recs: List[dict], model: Optional[str] = None, args: Optional[dict] = None) -> dict:
+    """The bench as an evaluation report (epode.eval.result/1 of the Epode specifications): one task per family, so that agent and
+    chat results share tables and tooling (epode-eval report / compare)."""
+    from .._version import __version__
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    tasks, flat = {}, {}
+    for fam, agg in rep["by_family"].items():
+        rs = [r for r in recs if r["family"] == fam]
+        outs = [outcome(r) for r in rs]
+        counts = {k: outs.count(k) for k in OUTCOMES}
+        failed = sum(counts[k] for k in ("timeout", "server_error", "scorer_error"))
+        metrics = {f"agent_{fam}": agg["pass_rate"], f"agent_{fam}_n": agg["n"], f"agent_{fam}_steps": agg["steps"], f"agent_{fam}_calls": agg["calls"],
+                   f"agent_{fam}_tool_errors": agg["tool_errors"]}
+        tasks[f"agent_{fam}"] = dict(status="incomplete" if failed else "complete", n=agg["n"], outcomes=counts, metrics=metrics, ci95=None,
+                                     problems=[f"{counts[k]} of {agg['n']} runs: {k}" for k in ("timeout", "server_error", "scorer_error") if counts[k]],
+                                     seconds=round(sum(r.get("seconds") or 0 for r in rs), 1))
+        flat.update(metrics)
+        flat[f"agent_{fam}_status"] = tasks[f"agent_{fam}"]["status"]
+    names = list(tasks)
+    incomplete = [n for n in names if tasks[n]["status"] != "complete"]
+    a = dict(tasks=names, limit=0, full=False, strict=True, **(args or {}))
+    status = "incomplete" if incomplete else "complete"
+    return dict(schema="epode.eval.result/1", harness=dict(name="epode-agent", version=__version__), model=model, backend=dict(kind="agent"),
+                created=stamp, finished=stamp, args=a, status=status, result_class="official" if status == "complete" and a["strict"] and not a["limit"]
+                else "experimental", incomplete=incomplete, outcomes={k: sum(t["outcomes"][k] for t in tasks.values()) for k in OUTCOMES}, tasks=tasks, **flat)
+
+
 def run_bench(tasks: List[Task], make_agent: Callable, workers: int = 8, out_dir: Optional[str] = None, keep: bool = False,
-              progress: bool = True) -> dict:
+              progress: bool = True, model: Optional[str] = None) -> dict:
     recs = []
     t0 = time.time()
     with cf.ThreadPoolExecutor(workers) as ex:
@@ -89,6 +133,14 @@ def run_bench(tasks: List[Task], make_agent: Callable, workers: int = 8, out_dir
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "report.json"), "w") as f:
             json.dump(rep, f, indent=1)
+        with open(os.path.join(out_dir, "scores.json"), "w") as f:              # the same runs as an evaluation report
+            json.dump(eval_result(rep, recs, model), f, indent=1)
+        with open(os.path.join(out_dir, "samples.jsonl"), "w") as f:            # per-run marks, for epode-eval compare
+            idx = {}
+            for r in recs:
+                t = f"agent_{r['family']}"
+                i = idx[t] = idx.get(t, -1) + 1
+                f.write(json.dumps({"task": t, "i": i, "id": r["id"], "ok": bool(r["passed"]), "outcome": outcome(r)}) + "\n")
         with open(os.path.join(out_dir, "tasks.jsonl"), "w") as f:
             for r in recs:
                 f.write(json.dumps({k: v for k, v in r.items() if k != "row"}, ensure_ascii=False, default=str) + "\n")

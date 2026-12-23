@@ -10,6 +10,9 @@ Changes that alter what a run does:
 - `epode-agent bench` counts runs that ended in a model error (server unreachable, request refused) as `run_errors`, marks the
   report `complete: false` and exits with status 2 (`--allow-errors` exits 0).
 
+- With `--out`, `epode-agent bench` also writes `scores.json` in the evaluation-result format of the Epode specifications (one
+  task per family) and `samples.jsonl` with the per-run marks, so that `epode-eval report` and `epode-eval compare` read agent runs.
+
 Fixed:
 
 - The package version has one source (`epode_agent/_version.py`), read by `pyproject.toml` and the User-Agent header. Release
