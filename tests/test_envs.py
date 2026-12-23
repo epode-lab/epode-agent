@@ -62,3 +62,42 @@ def test_bench_with_reference_model(tmp_path):
     rows = [json.loads(x) for x in open(tmp_path / "trajectories.jsonl")]
     assert len(rows) == len(tasks) and all(r["meta"]["passed"] for r in rows)
     assert json.load(open(tmp_path / "report.json"))["macro_pass_rate"] == 100.0
+
+
+def test_reasoning_families_forbid_running_code_and_scale():
+    from epode_agent.envs import FAMILIES, LONG_FAMILIES
+    for fam in ("trace_exec", "logic_premises"):
+        t = FAMILIES[fam](5)
+        assert t.allow == ("read",)
+        long_t = FAMILIES[fam + "_long"](5)
+        assert sum(map(len, long_t.files.values())) > 5 * sum(map(len, t.files.values()))
+        assert long_t.solve("") == t.solve("")                     # same puzzle, only more text around it
+    assert FAMILIES["math_tool"](1).allow == ("read", "exec")
+    assert set(LONG_FAMILIES) <= set(FAMILIES) and not set(LONG_FAMILIES) & {t.family for t in make_suite(n=1)}
+
+
+def test_bench_respects_task_permissions(tmp_path):
+    from epode_agent.envs import FAMILIES
+    task = FAMILIES["trace_exec"](0)
+    seen = {}
+
+    def make(tb, t):
+        seen["names"] = tb.names() and [s["function"]["name"] for s in tb.schemas()]
+        return Agent(ScriptedModel([{"content": "", "tool_calls": [{"id": "x", "type": "function", "function": {
+            "name": "run_command", "arguments": json.dumps({"command": "python main.py"})}}]}, t.solve("")]), tb)
+    rep = run_bench([task], make, workers=1, progress=False)
+    assert "run_command" not in seen["names"] and "python" not in seen["names"]
+    assert rep["records"][0]["tool_errors"] == 1 and rep["records"][0]["passed"]
+
+
+def test_logic_checker_reads_the_final_line():
+    from epode_agent.envs import FAMILIES
+    for seed in range(30):
+        t = FAMILIES["logic_premises"](seed)
+        right = t.solve("")
+        people = t.meta["people"]
+        reasoning = "Let me collect the facts.\n" + "\n".join(f"- note says something about {n}" for n in reversed(right.split(", "))) + "\n"
+        assert t.check("", reasoning + "\n**" + right + "**")[0], t.id
+        if t.meta["question"] == "order" and people > 2:
+            wrong = ", ".join(reversed(right.split(", ")))
+            assert not t.check("", reasoning + wrong)[0]

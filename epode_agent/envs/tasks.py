@@ -35,6 +35,7 @@ class Task:
     solve: Callable[[str], str]         # reference solution: changes the workspace, returns the answer
     tags: tuple = ()
     meta: dict = field(default_factory=dict)
+    allow: tuple = ("read", "write", "exec")    # tool kinds the agent gets for this task (reasoning tasks may forbid running code)
 
     def materialise(self, root):
         for p, c in self.files.items():
@@ -485,11 +486,220 @@ def no_tool(seed):
     return Task(f"no_tool/{seed}", "no_tool", q, files, check, solve, tags=("answer",))
 
 
+# ================================================================================================ reasoning and long-context families
+FILLER = ("The team met on Tuesday to review the quarterly plan. Most of the discussion was about hiring and the office move, which "
+          "is now expected in spring. Nothing in this part of the notes is relevant to the open questions. ")
+
+
+def _num(ans):
+    nums = re.findall(r"-?\d+(?:\.\d+)?", (ans or "").replace(",", ""))
+    return nums[-1] if nums else None
+
+
+# ------------------------------------------------------------------------------------------- trace_exec (read only, long context)
+def trace_exec(seed, scale=1):
+    """A chain of small functions spread over many modules, some constants overridden in a second settings file, decoy modules that
+    are never called. The agent may read but not run anything; it must trace by hand what main.py prints."""
+    rnd = random.Random(seed)
+    depth = rnd.randint(3, 6)
+    n_decoy = rnd.randint(3, 8)
+    names = rnd.sample(WORDS, depth + n_decoy)
+    chain, decoys = names[:depth], names[depth:]
+    consts = {f"K_{c.upper()}": rnd.randint(2, 9) for c in chain}
+    overridden = rnd.sample(list(consts), k=max(1, len(consts) // 3))
+    final_consts = dict(consts)
+    for k in overridden:
+        final_consts[k] = consts[k] + rnd.randint(1, 5)
+    files = {"settings.py": "".join(f"{k} = {v}\n" for k, v in consts.items()),
+             "settings_local.py": "from settings import *  # noqa\n\n" + "".join(f"{k} = {final_consts[k]}  # local override\n" for k in overridden)}
+    ops = []
+    for i, c in enumerate(chain):
+        k = f"K_{c.upper()}"
+        nxt = chain[i + 1] if i + 1 < depth else None
+        kind = rnd.choice(["add", "mul", "mod", "branch"])
+        call = f"{nxt}.step_{nxt}" if nxt else None
+        if kind == "add":
+            body = f"    y = x + {k}\n"
+        elif kind == "mul":
+            body = f"    y = x * {k} - {rnd.randint(1, 9)}\n"
+        elif kind == "mod":
+            body = f"    y = (x % {k}) + x // 2\n"
+        else:
+            body = f"    if x % 2 == 0:\n        y = x // 2 + {k}\n    else:\n        y = 3 * x - {k}\n"
+        ops.append(kind)
+        imp = "from settings_local import " + k + "\n" + (f"import {nxt}\n" if nxt else "")
+        doc = f'    """Step {i + 1} of the pipeline. {FILLER * rnd.randint(1, 3) * scale}"""\n'
+        ret = f"    return {call}(y)\n" if nxt else "    return y\n"
+        files[f"{c}.py"] = imp + f"\n\ndef step_{c}(x):\n" + doc + body + ret
+    for d in decoys:
+        files[f"{d}.py"] = (f"from settings import *  # noqa\n\n\ndef step_{d}(x):\n    \"\"\"Not used by main. {FILLER * scale}\"\"\"\n"
+                            f"    return x * {rnd.randint(2, 9)} + {rnd.randint(1, 50)}\n")
+    start = rnd.randint(5, 60)
+    files["main.py"] = f"import {chain[0]}\n\nprint({chain[0]}.step_{chain[0]}({start}))\n"
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        for p, c in files.items():
+            _write(d, p, c)
+        code, out = _run_py(d, "main.py")
+    want = out.strip().splitlines()[-1] if code == 0 else None
+    prompt = ("Without running any code, work out what `python main.py` prints. Read the modules it uses, follow the imports "
+              "(settings_local.py overrides some settings), and answer with the printed number only.")
+
+    def check(root, answer):
+        return (want is not None and _num(answer) == want), f"answer {answer!r}, expected {want}"
+
+    def solve(root):
+        return str(want)
+    fam = "trace_exec" if scale == 1 else "trace_exec_long"
+    return Task(f"{fam}/{seed}", fam, prompt, files, check, solve, tags=("answer", "reasoning", "long"),
+                meta={"depth": depth, "decoys": n_decoy, "ops": ops}, allow=("read",))
+
+
+# ------------------------------------------------------------------------------------------- logic_premises (read only, long context)
+PEOPLE = ["Mira", "Tomas", "Ines", "Jonah", "Priya", "Kenji", "Lena", "Omar", "Sofia", "Arjun", "Hana", "Felix"]
+
+
+def logic_premises(seed, scale=1):
+    """Facts about who is older than whom, scattered over dated notes with filler text; one early note is corrected by a later one.
+    The agent must read everything, apply the correction and order the people."""
+    rnd = random.Random(seed)
+    k = rnd.randint(4, 7)
+    people = rnd.sample(PEOPLE, k)
+    order = people[:]                      # oldest first (the truth)
+    rnd.shuffle(order)
+    facts = [(order[i], order[i + 1]) for i in range(k - 1)]          # a chain: enough to fix the order
+    extra = [(order[i], order[j]) for i in range(k) for j in range(i + 2, k)]
+    facts += rnd.sample(extra, min(len(extra), rnd.randint(0, 2)))
+    rnd.shuffle(facts)
+    wrong = rnd.choice(facts[:len(facts) // 2 + 1])
+    n_files = rnd.randint(3, 6)
+    files, buckets = {}, [[] for _ in range(n_files)]
+    for f_ in facts:
+        buckets[rnd.randrange(n_files)].append(f_)
+    for i, b in enumerate(buckets):
+        lines = [FILLER * rnd.randint(1, 4) * scale]
+        for a, c in b:
+            if (a, c) == wrong and i < n_files - 1:
+                lines.append(f"{c} is older than {a}.")              # stated the wrong way round here ...
+            else:
+                lines.append(f"{a} is older than {c}.")
+            lines.append(FILLER * rnd.randint(0, 2) * scale)
+        files[f"notes/2026-01-{i + 1:02d}.md"] = f"# Notes of 2026-01-{i + 1:02d}\n\n" + "\n\n".join(x for x in lines if x) + "\n"
+    wrong_file = next(i for i, b in enumerate(buckets) if wrong in b)
+    if wrong_file < n_files - 1:          # ... and corrected in the last note
+        last = f"notes/2026-01-{n_files:02d}.md"
+        files[last] += (f"\nCorrection: the note of 2026-01-{wrong_file + 1:02d} had {wrong[0]} and {wrong[1]} the wrong way round. "
+                        f"In fact {wrong[0]} is older than {wrong[1]}.\n")
+    q = rnd.choice(["order", "kth"])
+    if q == "order":
+        prompt = (f"The notes in notes/ say who is older than whom among {', '.join(sorted(people))}. Later notes can correct earlier "
+                  "ones. List all of them from oldest to youngest, separated by commas, and nothing else.")
+    else:
+        kk = rnd.randint(2, k - 1)
+        prompt = (f"The notes in notes/ say who is older than whom among {', '.join(sorted(people))}. Later notes can correct earlier "
+                  f"ones. Who is the {['', 'oldest', 'second oldest', 'third oldest', 'fourth oldest', 'fifth oldest', 'sixth oldest'][kk]}? "
+                  "Answer with the name only.")
+
+    def check(root, answer):
+        # the final answer is the last line that names people (a reply may reason first and answer at the end)
+        lines = [ln for ln in (answer or "").splitlines() if any(p_ in ln for p_ in people)]
+        if not lines:
+            return False, f"no name in the answer {answer!r}"
+        if q == "order":
+            full = [ln for ln in lines if all(p_ in ln for p_ in people)]
+            if not full:
+                return False, f"no line lists everyone: {lines[-1][:200]!r}"
+            got = list(dict.fromkeys(x for x in re.findall(r"[A-Z][a-z]+", full[-1]) if x in people))
+            return got == order, f"answer {got}, expected {order}"
+        names = [x for x in re.findall(r"[A-Z][a-z]+", lines[-1]) if x in people]
+        got = names[0] if names else None
+        return got == order[kk - 1], f"answer {lines[-1][:120]!r}, expected {order[kk - 1]}"
+
+    def solve(root):
+        return ", ".join(order) if q == "order" else order[kk - 1]
+    fam = "logic_premises" if scale == 1 else "logic_premises_long"
+    return Task(f"{fam}/{seed}", fam, prompt, files, check, solve, tags=("answer", "reasoning", "long"),
+                meta={"people": k, "files": n_files, "question": q}, allow=("read",))
+
+
+# ------------------------------------------------------------------------------------------- math_tool (tool-integrated reasoning)
+def math_tool(seed):
+    """Problems whose exact answer needs careful computation; the agent may use Python (exec allowed) and must give the number."""
+    rnd = random.Random(seed)
+    kind = rnd.choice(["savings", "divisible", "digits", "coins", "primes"])
+    if kind == "savings":
+        p, d, r, n = rnd.randint(500, 5000), rnd.randint(50, 400), rnd.choice([2.4, 3.0, 3.6, 4.2, 4.8, 6.0]), rnd.randint(12, 60)
+        bal = p
+        for _ in range(n):
+            bal = bal * (1 + r / 100 / 12) + d
+        want, tol = round(bal, 2), 0.011
+        prompt = (f"A savings account starts with {p} dollars. At the end of every month interest of {r}% per year, compounded monthly "
+                  f"(so {r}/12 % per month), is added and then a deposit of {d} dollars is made. What is the balance after {n} months, "
+                  "rounded to cents? Answer with the number only.")
+    elif kind == "divisible":
+        a, b = rnd.randint(1, 500), rnd.randint(5000, 99999)
+        x, y = rnd.sample([3, 4, 6, 7, 9, 11, 13], 2)
+        z = rnd.choice([5, 8, 10, 12, 15])
+        want, tol = sum(1 for i in range(a, b + 1) if (i % x == 0 or i % y == 0) and i % z != 0), 0
+        prompt = (f"How many integers n with {a} <= n <= {b} are divisible by {x} or by {y}, but not by {z}? Answer with the number only.")
+    elif kind == "digits":
+        a, b = rnd.randint(2, 19), rnd.randint(40, 300)
+        want, tol = sum(int(c) for c in str(a ** b)), 0
+        prompt = f"What is the sum of the decimal digits of {a}^{b}? Answer with the number only."
+    elif kind == "coins":
+        coins = sorted(rnd.sample([1, 2, 3, 5, 7, 10, 20, 25, 50], 4))
+        amount = rnd.randint(60, 300)
+        ways = [1] + [0] * amount
+        for c in coins:
+            for v in range(c, amount + 1):
+                ways[v] += ways[v - c]
+        want, tol = ways[amount], 0
+        prompt = (f"In how many different ways can an amount of {amount} be paid with coins of values {', '.join(map(str, coins))} "
+                  "(any number of each coin; order does not matter)? Answer with the number only.")
+    else:
+        a, b = rnd.randint(100, 5000), rnd.randint(20000, 120000)
+        sieve = bytearray([1]) * (b + 1)
+        sieve[0:2] = b"\x00\x00"
+        for i in range(2, int(b ** 0.5) + 1):
+            if sieve[i]:
+                sieve[i * i::i] = bytearray(len(sieve[i * i::i]))
+        want, tol = sum(i for i in range(a, b + 1) if sieve[i]), 0
+        prompt = f"What is the sum of all prime numbers p with {a} <= p <= {b}? Answer with the number only."
+
+    def check(root, answer):
+        g = _num(answer)
+        try:
+            ok = g is not None and abs(float(g) - float(want)) <= tol
+        except ValueError:
+            ok = False
+        return ok, f"answer {answer!r}, expected {want}"
+
+    def solve(root):
+        return f"{want:.2f}" if kind == "savings" else str(want)
+    return Task(f"math_tool/{seed}", "math_tool", prompt, {"README.md": "Scratch workspace.\n"}, check, solve,
+                tags=("answer", "reasoning", "tool"), meta={"kind": kind}, allow=("read", "exec"))
+
+
 FAMILIES = {f.__name__: f for f in (config_edit, ini_edit, code_fix, rename_symbol, doc_edit, data_answer, find_fact, write_function,
-                                    multi_part, no_tool)}
+                                    multi_part, no_tool, trace_exec, logic_premises, math_tool)}
+
+
+def trace_exec_long(seed):
+    """trace_exec with 12 times more surrounding text (about 20-30K tokens of workspace): long-context code reasoning."""
+    return trace_exec(seed, scale=12)
+
+
+def logic_premises_long(seed):
+    """logic_premises with 12 times more filler (about 20-30K tokens of notes): long-context deduction."""
+    return logic_premises(seed, scale=12)
+
+
+FAMILIES.update(trace_exec_long=trace_exec_long, logic_premises_long=logic_premises_long)
+LONG_FAMILIES = ("trace_exec_long", "logic_premises_long")
+DEFAULT_FAMILIES = tuple(f for f in FAMILIES if f not in LONG_FAMILIES)   # the default suite fits a 4K-token model
 
 
 def make_suite(families=None, n=10, seed0=0):
     """n tasks per family with seeds seed0 .. seed0+n-1 (evaluation uses seed0=0, training draws from seed0 >= 100000)."""
-    fams = families or list(FAMILIES)
+    fams = families or list(DEFAULT_FAMILIES)
     return [FAMILIES[f](seed0 + i) for f in fams for i in range(n)]

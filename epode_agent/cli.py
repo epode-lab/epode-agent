@@ -117,9 +117,9 @@ def main(argv=None):
 
 
 def bench(argv):
-    from .envs import FAMILIES, make_suite, run_bench
+    from .envs import DEFAULT_FAMILIES, make_suite, run_bench
     ap = argparse.ArgumentParser(prog="epode-agent bench", description="Run the verifiable agent task suite.")
-    ap.add_argument("--families", default=",".join(FAMILIES))
+    ap.add_argument("--families", default=",".join(DEFAULT_FAMILIES), help="default: all but the long-context families")
     ap.add_argument("--n", type=int, default=10, help="tasks per family")
     ap.add_argument("--seed0", type=int, default=0)
     ap.add_argument("--workers", type=int, default=16, help="tasks run in parallel")

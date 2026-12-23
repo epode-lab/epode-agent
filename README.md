@@ -70,7 +70,7 @@ def price(product, currency="EUR"):
 
 ## Task environments
 
-`epode_agent.envs` has 10 task families. Each one generates tasks from a seed and checks the result mechanically:
+`epode_agent.envs` has 15 task families. Each one generates tasks from a seed and checks the result mechanically. A task can also restrict the tools: the reasoning tasks allow reading but not running code.
 
 | family | the agent must | checked by |
 |---|---|---|
@@ -84,8 +84,12 @@ def price(product, currency="EUR"):
 | `write_function` | implement a function from a description and add a test | hidden tests pass, own test passes |
 | `multi_part` | three independent file changes plus a change log | every file and log line |
 | `no_tool` | answer a plain question without touching the workspace | answer and unchanged workspace |
+| `trace_exec` | read-only: work out by hand what a program spread over several modules prints (settings overrides, decoy modules) | the printed number |
+| `logic_premises` | read-only: order people from facts scattered over dated notes, where a later note corrects an earlier one | the exact order or name |
+| `math_tool` | exact answers that need computation (compound savings, inclusion-exclusion counts, big-number digit sums, coin change, prime sums); Python allowed | the number |
+| `trace_exec_long`, `logic_premises_long` | the same two read-only reasoning tasks inside about 12 times more text (around 45K characters) | as above |
 
-The tests check every checker on many seeds: the untouched workspace must fail and the reference solution must pass.
+The tests check every checker on many seeds: the untouched workspace must fail and the reference solution must pass. The default suite leaves out the two long families, so it fits a 4K-token model; name them with `--families` to measure long-context reasoning.
 
 `epode-agent bench` runs a suite in parallel, one temporary workspace per task. It reports the pass rate per family, steps, calls, tool errors, unreadable calls and time, and saves every trajectory as a training row (OpenAI messages + tools) together with the checker's verdict. Evaluation uses seeds from 0 and training uses seeds from 100,000, so the two never overlap.
 
@@ -100,6 +104,13 @@ Evaluation seeds 0–19 of every family, greedy decoding, served by vLLM on one 
 | Odyssey chat r003 | `odyssey-r003` | 10.0% | – | 0.93 | 0.10 | 100 s |
 
 The harness reported no errors of its own in any run. The one failure of the strong model was an INI edit it got wrong.
+
+Reasoning and long-context families (seeds 0–19, long variants 0–9):
+
+| model | `trace_exec` | `logic_premises` | `math_tool` | `trace_exec_long` | `logic_premises_long` |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B | 95% | 100% | 100% | 100% | 100% |
+| Odyssey r003 (`epode` profile) | 0% | 10% | 0% | – (does not fit its 4K window) | – |
 
 r003 passes only `no_tool` (100%) and one `find_fact` task. Every task that needs a file changed fails. In three of four runs it answers before looking at anything, writes tool results itself instead of calling a tool, uses placeholder paths such as `path/to/file.txt`, and repeats failing calls. The harness now catches the invented tool results, but the behaviour itself has to be trained. The next step is agent post-training: [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -119,7 +130,7 @@ pip install pytest -e ".[docx]"
 pytest -q
 ```
 
-50 tests, CPU only, no server. Scripted models drive the loop, parallel calls, recovery, context fitting, delegation and the command line. Every tool and every task checker is exercised.
+58 tests, CPU only, no server. Scripted models drive the loop, parallel calls, recovery, context fitting, delegation and the command line. Every tool and every task checker is exercised.
 
 ## Licence
 

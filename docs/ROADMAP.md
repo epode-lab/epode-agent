@@ -8,8 +8,8 @@ what has to improve. This page lists what is in place, what each next step is fo
 | | status |
 |---|---|
 | Harness | Tool loop with context fitting, parallel calls, recovery from bad calls, journaled edits with undo, permissions, team mode, traces, 48 CPU tests |
-| Task environments | 10 families with seeded generators and verified checkers (evaluation seeds 0+, training seeds 100,000+) |
-| Teacher (Qwen3.6-35B-A3B FP8) | 99.5% single-agent, 100% team mode, 0.08 tool errors per task, no unreadable calls |
+| Task environments | 15 families with seeded generators and verified checkers (evaluation seeds 0+, training seeds 100,000+), including read-only code tracing and deduction over scattered notes, in normal and long (about 45K characters) form, and tool-integrated maths |
+| Teacher (Qwen3.6-35B-A3B FP8) | 99.5% single-agent, 100% team mode, 0.08 tool errors per task, no unreadable calls; reasoning families 59/60, long variants 20/20 |
 | Odyssey r003 (chat, no agent training) | Agent bench 11.0% (it passes only the no-tool family). BFCL v3 23.5. With a system prompt or a tool list in the request it answers tersely: GSM8K falls from 57.3 to 8.7–14.8. With a one-line Python hint and no tool list it reaches 51.8 |
 | Agent SFT data v1 | 2,463 passing teacher runs on training seeds: 2,209 tokens median, all within 4K, 1.26M supervised tokens |
 
@@ -27,7 +27,8 @@ success teach directly.
    assistant turns only, tool calls included; tool outputs are context. v1: 3,000 runs, 2,463 rows after dropping failed runs and
    duplicates. `no_tool` and `find_fact` produced many exact duplicates (only a few distinct prompts), so their generators need
    more variety before the next round.
-2. **More and harder families.** Multi-file refactors, debugging from a stack trace, long documents (outline-then-edit), spreadsheets
+2. **More and harder families.** The current ones are close to the ceiling for the teacher, so add harder tiers: deeper call
+   chains, more people and several corrections, 64K-128K variants. Also: multi-file refactors, debugging from a stack trace, long documents (outline-then-edit), spreadsheets
    (CSV/xlsx), log analysis, tasks that need asking for clarification, tasks where the right move is to refuse an unsafe command,
    and multi-agent tasks with dependencies. Each family needs a generator, a checker and a reference solution, and the checker test
    (untouched fails, solved passes) before it is used.

@@ -27,7 +27,7 @@ def run_task(task: Task, make_agent: Callable, keep: bool = False, base_dir: Opt
     rec = dict(id=task.id, family=task.family, passed=False)
     try:
         task.materialise(root)
-        tb = default_toolbox(root)
+        tb = default_toolbox(root, allow=task.allow)
         agent = make_agent(tb, task)
         r = agent.run(task.prompt)
         passed, detail = task.check(root, r.answer)
