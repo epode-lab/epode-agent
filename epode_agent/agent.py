@@ -1,103 +1,328 @@
-"""The agent loop: the model sees the task and the tool signatures, may answer or call tools, sees the results, and repeats until it
-answers without a call or the step limit is reached.
+"""The agent loop.
 
-Works with any OpenAI-compatible server that serves an Epode chat model with the Epode chat template and a Hermes tool parser
-(vLLM: `--chat-template chat_template.jinja --enable-auto-tool-choice --tool-call-parser hermes`). If the server returns the calls as
-text instead (no parser), the `<tool_call>{...}</tool_call>` blocks are read from the reply here.
+Each step the model sees the conversation (fitted to its context window) and either answers or calls tools. Calls of one step run in
+parallel (writes one at a time), every result goes back as a `tool` message, and the loop ends when the model answers without a call,
+when the step limit or the deadline is reached (one last request without tools asks for the answer), or on an unrecoverable error.
+
+What keeps runs from going wrong:
+  * calls are read from the server's `tool_calls`, from `<tool_call>{...}</tool_call>` text, or (profile permitting) from ```python
+    blocks; an unreadable call is answered with the exact format to use instead of being dropped silently;
+  * the same call (same tool, same arguments) repeated `max_repeat` times gets a note that its result will not change;
+  * tool errors never stop the run; they are text the model reads and acts on;
+  * a reply that invents a <tool_response> instead of calling a tool is not taken as the answer; the model is told to call the tool;
+  * long histories are fitted to the context: old tool outputs are shortened first, then the oldest steps are dropped, and a
+    context-overflow answer from the server triggers a harder fit and a retry;
+  * every event (model reply, call, result, fit, answer) goes to `on_event` and to an optional JSONL trace.
 """
+from __future__ import annotations
+
+import concurrent.futures as cf
 import json
 import re
+import threading
 import time
 import uuid
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional
 
-import requests
+from .client import PROFILES, ContextOverflow, Profile
+from .tools.base import Toolbox, ToolResult
 
-CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
-CODE = re.compile(r"```(?:python|py)\n(.*?)```", re.S)
-SYSTEM = ("You are a careful assistant that can use tools. Think about what you need, call a tool when it helps (for example run Python "
-          "to compute or check something), read its result, and then give the final answer. When you are done, answer without a tool call.")
+CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S)
+OPEN_CALL = re.compile(r"<tool_call>\s*(\{.*)$", re.S)
+CODE = re.compile(r"```(?:python|py)[ \t]*\n(.*?)```", re.S)
+THINK = re.compile(r"<think>.*?</think>\s*", re.S)
 
-
-class ChatClient:
-    """Minimal OpenAI-compatible chat client (stdlib + requests). stop_token_ids defaults to the Epode end tokens."""
-
-    def __init__(self, url="http://127.0.0.1:8401/v1", model="odyssey-chat", temperature=0.0, max_tokens=1024, stop_token_ids=(9, 0, 4),
-                 timeout=600, api_key=None):
-        self.url, self.model, self.temperature, self.max_tokens = url.rstrip("/"), model, temperature, max_tokens
-        self.stop_token_ids, self.timeout, self.api_key = list(stop_token_ids or []), timeout, api_key
-
-    def __call__(self, messages, tools=None):
-        body = dict(model=self.model, messages=messages, temperature=self.temperature, max_tokens=self.max_tokens)
-        if tools:
-            body["tools"] = tools
-        if self.stop_token_ids:
-            body["stop_token_ids"] = self.stop_token_ids
-        h = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        for attempt in range(3):
-            try:
-                r = requests.post(self.url + "/chat/completions", json=body, headers=h, timeout=self.timeout)
-                r.raise_for_status()
-                return r.json()["choices"][0]["message"]
-            except Exception:
-                if attempt == 2:
-                    raise
-                time.sleep(2 * (attempt + 1))
+SYSTEM = """You are an expert assistant that completes tasks by using tools. Work like a careful engineer:
+- Understand the task first. Look before you change anything: list and read the relevant files.
+- Make small, exact changes. Prefer edit_file over rewriting whole files; copy old_text exactly from what you read.
+- Check your work: re-read changed files, run the tests or the program when there is one.
+- If a tool returns an error, read it, fix the call and try again; do not repeat a failing call unchanged.
+- Calls that do not depend on each other can be made together in one step.
+- When the task is done, reply with a short summary of what you did and the final answer, without a tool call."""
 
 
-def parse_calls(message):
-    """Tool calls of a reply as [(id, name, arguments_dict_or_str)], from the server's tool_calls or from <tool_call> blocks in the text."""
-    calls = []
+@dataclass
+class Event:
+    type: str           # reply | call | result | fit | answer | error
+    step: int
+    data: dict
+    time: float = field(default_factory=time.time)
+
+
+@dataclass
+class RunResult:
+    answer: str
+    stopped: str        # answer | step_limit | deadline | error
+    steps: int
+    calls: int
+    tool_errors: int
+    format_errors: int
+    messages: list      # the full conversation (never shortened)
+    usage: dict
+    seconds: float
+    changed_files: List[str] = field(default_factory=list)
+    error: str = ""
+
+    def ok(self):
+        return self.stopped == "answer"
+
+
+def _strip_fence(b):
+    b = b.strip()
+    if b.startswith("```"):
+        b = b.strip("`").strip()
+        if b.startswith("json"):
+            b = b[4:]
+    return b.strip()
+
+
+def _lenient_json(s):
+    """Repair the two most common slips: a trailing comma, and one closing brace too few or too many."""
+    t = re.sub(r",\s*([}\]])", r"\1", s.strip())
+    for cand in (t, t + "}", t[:-1] if t.endswith("}}") else None):
+        if cand is None:
+            continue
+        try:
+            return json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def parse_calls(message, code_blocks=False):
+    """(calls, problem): calls as [(id, name, arguments)], from tool_calls, <tool_call> text blocks, or ```python blocks (when
+    code_blocks); problem is a message for the model when a call was written but could not be read."""
+    calls, problem = [], None
     for tc in message.get("tool_calls") or []:
         fn = tc.get("function", tc)
-        calls.append((tc.get("id") or uuid.uuid4().hex[:12], fn.get("name"), fn.get("arguments", {})))
-    if not calls and message.get("content"):
-        for blk in CALL.findall(message["content"]):
+        calls.append((tc.get("id") or "call_" + uuid.uuid4().hex[:10], fn.get("name"), fn.get("arguments", {})))
+    text = message.get("content") or ""
+    if not calls and "<tool_call>" in text:
+        blocks = CALL.findall(text)
+        m = OPEN_CALL.search(CALL.sub("", text))
+        if m:
+            blocks.append(m.group(1))   # a last call whose closing tag is missing (stop string or length limit)
+        for b in blocks:
+            b = _strip_fence(b)
             try:
-                d = json.loads(blk)
+                d = json.loads(b)
             except json.JSONDecodeError:
+                d = _lenient_json(b)
+            if not isinstance(d, dict) or not d.get("name"):
+                problem = ("Your tool call could not be read. Write each call as\n<tool_call>\n{\"name\": \"TOOL\", \"arguments\": "
+                           "{...}}\n</tool_call>\nwith valid JSON (escape quotes and line breaks inside strings).")
                 continue
-            calls.append((uuid.uuid4().hex[:12], d.get("name"), d.get("arguments", {})))
-    return calls
+            args = d.get("arguments", d.get("parameters", {}))
+            calls.append(("call_" + uuid.uuid4().hex[:10], d["name"], args))
+    if not calls and code_blocks:
+        blocks = [b for b in CODE.findall(text) if b.strip()]
+        if blocks:
+            calls.append(("call_" + uuid.uuid4().hex[:10], "python", {"code": blocks[-1]}))
+    return calls, problem
 
 
 def strip_calls(text):
-    return CALL.sub("", text or "").strip()
+    t = THINK.sub("", text or "")
+    t = CALL.sub("", t)
+    return OPEN_CALL.sub("", t).strip()
+
+
+def estimate_tokens(messages) -> int:
+    """Conservative token estimate (about 3 characters per token for code and English, 1 per CJK character)."""
+    n = 0
+    for m in messages:
+        c = m.get("content") or ""
+        cjk = sum(1 for ch in c if "\u4e00" <= ch <= "\u9fff")
+        n += (len(c) - cjk) / 3.0 + cjk + 8
+        for tc in m.get("tool_calls") or []:
+            n += len(json.dumps(tc.get("function", {}))) / 3.0 + 8
+    return int(n)
 
 
 class Agent:
-    def __init__(self, model, toolbox, system=SYSTEM, max_steps=8, max_calls_per_step=4, run_code_blocks=True, send_schemas=True):
-        """run_code_blocks: when a reply has no tool call but contains a ```python block and the toolbox has the python tool, run the
-        block as if the model had called python, and give the output back (models not yet trained on the call format still get to
-        use the interpreter). Each distinct block runs once.
-        send_schemas: put the tool signatures in the request. False = code-block mode only (the model is told in the system prompt
-        that ```python blocks are run); small chat models that answer tersely when a tool list is present do better this way."""
-        self.model, self.toolbox, self.system = model, toolbox, system
-        self.max_steps, self.max_calls_per_step, self.run_code_blocks = max_steps, max_calls_per_step, run_code_blocks
-        self.send_schemas = send_schemas
+    def __init__(self, model, toolbox: Toolbox, system: Optional[str] = SYSTEM, profile=None, max_steps: int = 30,
+                 max_parallel: int = 8, max_repeat: int = 3, deadline_s: Optional[float] = None, on_event: Optional[Callable] = None,
+                 trace: Optional[str] = None, name: str = "agent", run_code_blocks: Optional[bool] = None,
+                 send_schemas: Optional[bool] = None):
+        self.model, self.system, self.name = model, system, name
+        p = profile if profile is not None else getattr(model, "profile", None) or PROFILES["native"]
+        self.profile: Profile = PROFILES[p] if isinstance(p, str) else p
+        ts = self.profile.toolset
+        self.toolbox = toolbox.subset(names=[n for n in toolbox.names() if n in ts or toolbox.tools[n].kind == "agent"]) if ts else toolbox
+        self.max_steps, self.max_parallel, self.max_repeat, self.deadline_s = max_steps, max_parallel, max_repeat, deadline_s
+        self.on_event, self.trace_path = on_event, trace
+        self.code_blocks = self.profile.code_blocks if run_code_blocks is None else run_code_blocks
+        self.send_schemas = self.profile.send_schemas if send_schemas is None else send_schemas
+        self._trace_lock = threading.Lock()
+        self._schema_tokens = 0
 
-    def run(self, task, history=None):
-        """Returns dict(answer, steps, calls, messages, stopped) where stopped is 'answer' or 'step_limit'."""
-        messages = ([{"role": "system", "content": self.system}] if self.system else []) + list(history or []) + [{"role": "user", "content": task}]
-        n_calls, ran = 0, set()
-        for step in range(1, self.max_steps + 1):
-            msg = self.model(messages, tools=self.toolbox.schemas() if self.send_schemas else None)
-            calls = parse_calls(msg)[:self.max_calls_per_step]
-            if not calls and self.run_code_blocks and "python" in self.toolbox.tools and step < self.max_steps:
-                blocks = [b for b in CODE.findall(msg.get("content") or "") if b.strip() and b not in ran]
-                if blocks:
-                    ran.add(blocks[-1])
-                    calls = [(uuid.uuid4().hex[:12], "python", {"code": blocks[-1]})]
-            if not calls:
+    # ------------------------------------------------------------ events
+    def _emit(self, type_, step, **data):
+        ev = Event(type_, step, data)
+        if self.on_event:
+            try:
+                self.on_event(self, ev)
+            except Exception:       # a broken display must not stop the run
+                pass
+        if self.trace_path:
+            with self._trace_lock, open(self.trace_path, "a") as f:
+                f.write(json.dumps({"agent": self.name, "type": type_, "step": step, "time": ev.time, **data}, ensure_ascii=False,
+                                   default=str) + "\n")
+
+    # ------------------------------------------------------------ context
+    def _budget(self):
+        return max(1024, self.profile.context_tokens - self.profile.max_tokens - 256 - self._schema_tokens)
+
+    def _fit(self, messages, budget):
+        """A copy of messages that fits `budget` tokens: old tool outputs shortened first, then the oldest steps dropped."""
+        if estimate_tokens(messages) <= budget:
+            return messages, None
+        msgs = [dict(m) for m in messages]
+        head = 0
+        while head < len(msgs) and head < 2 and msgs[head]["role"] in ("system", "user"):
+            head += 1                                   # the system prompt and the task stay
+        tool_idx = [i for i, m in enumerate(msgs) if m["role"] == "tool"]
+        for i in tool_idx[:-2]:
+            c = msgs[i].get("content") or ""
+            if len(c) > 400:
+                msgs[i]["content"] = c[:300] + "\n... [output shortened to save context; call the tool again if you need it]"
+        if estimate_tokens(msgs) <= budget:
+            return msgs, "shortened old tool outputs"
+        groups, i = [], head                            # whole steps: an assistant message and the tool results that answer it
+        while i < len(msgs):
+            j = i + 1
+            while j < len(msgs) and msgs[j]["role"] == "tool":
+                j += 1
+            groups.append((i, j))
+            i = j
+        dropped = 0
+        while len(groups) > 2 and estimate_tokens(msgs[:head] + [m for a, b in groups for m in msgs[a:b]]) > budget:
+            groups.pop(0)
+            dropped += 1
+        kept = [m for a, b in groups for m in msgs[a:b]]
+        note = {"role": "user", "content": f"[{dropped} earlier step(s) were removed to fit the context. Files you changed keep their "
+                                           "changes; re-read anything you need.]"}
+        out = msgs[:head] + [note] + kept
+        if estimate_tokens(out) > budget:              # last resort: shorten what is left
+            for m in out[head + 1:]:
+                if m["role"] in ("tool", "assistant") and len(m.get("content") or "") > 600:
+                    m["content"] = m["content"][:500] + "\n... [shortened]"
+        return out, f"removed {dropped} old step(s)"
+
+    def _request(self, messages, step, tools):
+        budget = self._budget()
+        for _ in range(3):
+            fitted, how = self._fit(messages, budget)
+            if how:
+                self._emit("fit", step, how=how, tokens=estimate_tokens(fitted), budget=budget)
+            try:
+                return self.model(fitted, tools=tools)
+            except ContextOverflow:
+                budget = int(budget * 0.6)
+                self._emit("fit", step, how="the server reported a context overflow; fitting harder", budget=budget)
+        raise ContextOverflow("the conversation does not fit the context window")
+
+    # ------------------------------------------------------------ run
+    def _messages(self, task, history):
+        hint = ("\n\n" + self.profile.task_hint) if self.profile.task_hint else ""
+        msgs = []
+        if self.system and self.profile.system_role == "system":
+            msgs.append({"role": "system", "content": self.system})
+            msgs += list(history or [])
+            msgs.append({"role": "user", "content": task + hint})
+        elif self.system and self.profile.system_role == "user":
+            msgs += list(history or [])
+            msgs.append({"role": "user", "content": self.system + "\n\n" + task + hint})
+        else:
+            msgs += list(history or [])
+            msgs.append({"role": "user", "content": task + hint})
+        return msgs
+
+    def _run_calls(self, calls, step, counts):
+        lock = threading.Lock()
+
+        def one(c):
+            cid, name, args = c
+            key = name + (args if isinstance(args, str) else json.dumps(args, sort_keys=True, default=str))
+            with lock:
+                counts[key] = counts.get(key, 0) + 1
+                n = counts[key]
+            self._emit("call", step, id=cid, name=name, arguments=args)
+            if n > self.max_repeat:
+                r = ToolResult(name, args, f"error: you already made this exact call {n - 1} times and the result will not change; "
+                                           "try a different approach or give your answer", False)
+            else:
+                r = self.toolbox.call(name, args)
+            self._emit("result", step, id=cid, name=name, ok=r.ok, text=r.text, seconds=round(r.seconds, 3))
+            return r
+        if len(calls) == 1 or self.max_parallel <= 1:
+            return [one(c) for c in calls]
+        with cf.ThreadPoolExecutor(min(self.max_parallel, len(calls))) as ex:
+            return list(ex.map(one, calls))
+
+    def run(self, task: str, history: Optional[list] = None) -> RunResult:
+        t0 = time.time()
+        ws = getattr(self.toolbox, "workspace", None)
+        j0 = len(ws.journal) if ws else 0
+        tools = self.toolbox.schemas(compact=self.profile.compact_schemas) if self.send_schemas else None
+        self._schema_tokens = int(len(json.dumps(tools)) / 3.0) if tools else 0
+        messages = self._messages(task, history)
+        n_calls = tool_err = fmt_err = 0
+        counts = {}
+        stopped, answer, error = "step_limit", "", ""
+        u0 = dict(getattr(self.model, "usage", {}) or {})
+        step = 0
+        try:
+            for step in range(1, self.max_steps + 1):
+                if self.deadline_s and time.time() - t0 > self.deadline_s:
+                    stopped = "deadline"
+                    break
+                msg = self._request(messages, step, tools)
+                text = msg.get("content") or ""
+                calls, problem = parse_calls(msg, self.code_blocks and "python" in self.toolbox)
+                self._emit("reply", step, text=text, calls=len(calls), finish=msg.get("finish_reason"))
+                if not calls and problem:
+                    fmt_err += 1
+                    messages.append({"role": "assistant", "content": text})
+                    messages.append({"role": "user", "content": problem})
+                    continue
+                if not calls and "<tool_response>" in text and step < self.max_steps and fmt_err < 3:
+                    fmt_err += 1          # the model wrote a tool result itself instead of calling the tool
+                    messages.append({"role": "assistant", "content": text})
+                    messages.append({"role": "user", "content": "Do not write <tool_response> yourself: tool results come only from real "
+                                                                "tool calls. Call the tool you need and wait for its result, or give your "
+                                                                "final answer based on results you have actually seen."})
+                    continue
+                if not calls:
+                    if msg.get("finish_reason") == "length" and step < self.max_steps:
+                        fmt_err += 1
+                        messages.append({"role": "assistant", "content": text})
+                        messages.append({"role": "user", "content": "Your reply was cut off by the length limit. Continue from where it "
+                                                                    "stopped; if you were writing a large file, write it in parts."})
+                        continue
+                    answer, stopped = strip_calls(text), "answer"
+                    messages.append({"role": "assistant", "content": answer})
+                    break
+                messages.append({"role": "assistant", "content": strip_calls(text),
+                                 "tool_calls": [{"id": i, "type": "function",
+                                                 "function": {"name": n, "arguments": a if isinstance(a, str) else
+                                                              json.dumps(a, ensure_ascii=False)}} for i, n, a in calls]})
+                for (cid, name, _), r in zip(calls, self._run_calls(calls, step, counts)):
+                    n_calls += 1
+                    tool_err += not r.ok
+                    messages.append({"role": "tool", "tool_call_id": cid, "name": name, "content": r.text})
+            if stopped != "answer":
+                messages.append({"role": "user", "content": "Stop using tools now and give your final answer: what you did, what is left, "
+                                                            "and the result."})
+                msg = self._request(messages, step, None)
                 answer = strip_calls(msg.get("content"))
                 messages.append({"role": "assistant", "content": answer})
-                return dict(answer=answer, steps=step, calls=n_calls, messages=messages, stopped="answer")
-            messages.append({"role": "assistant", "content": strip_calls(msg.get("content")),
-                             "tool_calls": [{"id": i, "type": "function", "function": {"name": n,
-                                             "arguments": a if isinstance(a, str) else json.dumps(a)}} for i, n, a in calls]})
-            for i, n, a in calls:
-                n_calls += 1
-                messages.append({"role": "tool", "tool_call_id": i, "name": n, "content": self.toolbox.call(n, a)})
-        final = self.model(messages)  # out of steps: one last answer without tools
-        answer = strip_calls(final.get("content"))
-        messages.append({"role": "assistant", "content": answer})
-        return dict(answer=answer, steps=self.max_steps, calls=n_calls, messages=messages, stopped="step_limit")
+        except Exception as e:      # the run ends; its record is kept
+            stopped, error = "error", f"{type(e).__name__}: {e}"
+            self._emit("error", step, error=error)
+        u1 = getattr(self.model, "usage", {}) or {}
+        usage = {k: u1.get(k, 0) - u0.get(k, 0) for k in u1}
+        changed = sorted({c.path for c in ws.journal[j0:]}) if ws else []
+        self._emit("answer", step, answer=answer, stopped=stopped)
+        return RunResult(answer, stopped, step, n_calls, tool_err, fmt_err, messages, usage, round(time.time() - t0, 2), changed, error)

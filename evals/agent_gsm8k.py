@@ -12,7 +12,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from epode_agent import Agent, ChatClient, default_toolbox  # noqa: E402
+from epode_agent import Agent, ChatClient, Profile, default_toolbox  # noqa: E402
 from epode_agent.agent import SYSTEM  # noqa: E402
 
 NUM = re.compile(r"-?\d[\d,]*\.?\d*")
@@ -48,6 +48,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--url", default="http://127.0.0.1:8401/v1")
     ap.add_argument("--model", default="odyssey-chat")
+    ap.add_argument("--profile", default="odyssey-r003")
     ap.add_argument("--n", type=int, default=300)
     ap.add_argument("--workers", type=int, default=64)
     ap.add_argument("--system", default="code", choices=sorted(SYSTEMS), help="system prompt of the agent runs")
@@ -57,7 +58,7 @@ def main():
     from datasets import load_dataset
     ds = load_dataset("openai/gsm8k", "main", split="test").select(range(a.n))
     probs = [(r["question"], r["answer"].split("####")[-1].strip().replace(",", "")) for r in ds]
-    client = ChatClient(a.url, a.model, max_tokens=768)
+    client = ChatClient(a.url, a.model, profile=a.profile, max_tokens=768)
     tb = default_toolbox(python_timeout=10)
     suffix = "\n\nGive the final answer as a number at the end."
 
@@ -67,10 +68,12 @@ def main():
 
     def agent(p):
         task = p[0] + ("\n\n" + HINT if a.hint else suffix)   # r003 answers with a bare (often wrong) number when both are present
-        r = Agent(client, tb, system=SYSTEMS[a.system], max_steps=6, send_schemas=not a.no_schemas).run(task)
-        calls = [m for m in r["messages"] if m["role"] == "tool"]
-        bad = sum(m["content"].startswith("error: arguments") or m["content"].startswith("error: unknown tool") for m in calls)
-        return dict(ok=same(final_number(r["answer"]), p[1]), calls=r["calls"], bad=bad, limit=r["stopped"] == "step_limit")
+        prof = Profile("eval", system_role="system", send_schemas=not a.no_schemas, stop_token_ids=client.profile.stop_token_ids,
+                       context_tokens=client.profile.context_tokens, max_tokens=768)
+        r = Agent(client, tb, system=SYSTEMS[a.system], max_steps=6, profile=prof).run(task)
+        calls = [m for m in r.messages if m["role"] == "tool"]
+        bad = sum(m["content"].startswith(("error: the arguments", "error: unknown tool")) for m in calls)
+        return dict(ok=same(final_number(r.answer), p[1]), calls=r.calls, bad=bad, limit=r.stopped == "step_limit")
 
     t0 = time.time()
     with cf.ThreadPoolExecutor(a.workers) as ex:

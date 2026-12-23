@@ -1,83 +1,125 @@
 # epode-agent
 
-A small agent runtime for Epode chat models. It talks to any OpenAI-compatible server and runs a tool-calling loop: the model sees the task, may call a tool or write a Python block, sees the result, and keeps going until it answers. The only dependency is `requests`.
+An agent harness for Epode chat models and any model behind an OpenAI-compatible server. Agents read, search and edit files and documents in a workspace, run code and shell commands, and split work across helper agents. Every task family comes with a mechanical checker, so the same harness evaluates agents and produces training data and RL rewards.
 
 ```bash
-pip install -e .
-epode-agent "What is the sum of all prime numbers below 1000?" --trace
+pip install -e ".[docx]"
+epode-agent "Fix the failing tests" --workspace ./myproject --url http://127.0.0.1:8000/v1 --model my-model --profile native --diff
+epode-agent -i --workspace ./notes --confirm write,exec          # interactive; asks before each write or command
+epode-agent "Update the three service configs and write CHANGES.md" --workspace ./deploy --team
+epode-agent bench --n 20 --out results/my_model                  # the verifiable task suite
 ```
 
 ```python
-from epode_agent import Agent, ChatClient, default_toolbox
+from epode_agent import Agent, ChatClient, Team, default_toolbox
 
-agent = Agent(ChatClient("http://127.0.0.1:8401/v1", "odyssey-chat"), default_toolbox(workspace="docs/"))
-print(agent.run("How many routed experts does Odyssey use per layer?")["answer"])
+client = ChatClient("http://127.0.0.1:8000/v1", "my-model", profile="qwen")
+tools = default_toolbox("./myproject")                 # file, document, shell, Python, calculator and plan tools
+result = Agent(client, tools).run("Rename parse_cfg to parse_config everywhere and run the tests")
+print(result.answer, result.changed_files)
+print(tools.workspace.diff())                          # every change as a unified diff; tools.workspace.undo() reverts
+Team(client, tools).run("Three independent edits ... then summarise")   # a lead agent delegating to parallel helpers
 ```
 
-## Tools
+## What the harness does
 
-| tool | what it does |
+**Tools**, grouped by permission kind:
+
+| kind | tools |
 |---|---|
-| `python` | runs a Python 3 snippet in a fresh `python -I` process in a temporary folder, with a time limit; returns stdout and the end of stderr |
-| `calculator` | exact arithmetic through an AST whitelist (no names or calls outside it) |
-| `list_files`, `read_file`, `search_files` | read-only access to one workspace folder; paths outside it are refused |
+| read | `read_file` (numbered lines, paging), `list_files` (glob), `grep` (regex), `outline` (Markdown headings), `read_docx`, `show_changes`, `calculator`, `update_plan` |
+| write | `write_file`, `edit_file` (exact, unique replacement), `delete_file` (to the workspace trash), `undo`, `replace_section` / `insert_section` (Markdown), `edit_docx` (Word, style kept) |
+| exec | `python`, `run_command` (bash), both in the workspace folder, with time limits |
+| net | `fetch_url` (off unless enabled, optional host allow-list) |
+| agent | `delegate` (in team mode) |
 
-A new tool is a decorated function:
+`--allow` turns kinds on, and `--confirm` asks before each call of a kind. New tools are one decorator:
 
 ```python
-from epode_agent import Toolbox, tool
+from epode_agent import tool
 
-@tool("Look up the price of a product.", product=("string", "product name"))
-def price(product):
-    return {"apple": "0.40"}.get(product, "unknown")
-
-toolbox = Toolbox([price])
+@tool("Look up the price of a product.", product=("string", "product name"), currency=("string", "ISO code", "EUR"))
+def price(product, currency="EUR"):
+    ...
 ```
 
-The `python` tool is not a security sandbox. Run agents that handle untrusted input inside a container.
+**Guards against the usual agent mistakes:**
 
-## How calls are read
+- **Paths.** Every path, symbolic links included, is resolved inside the workspace; anything outside is refused.
+- **Overwrites.** An existing file has to be read before it can be overwritten.
+- **Edits.** `edit_file` changes only an exact text that occurs exactly once. When it misses, the error says why and shows the closest lines; when the text occurs several times, it gives their line numbers. Differences in trailing spaces and line endings are tolerated.
+- **Undo.** Every write is atomic and journaled, so `diff()` and `undo()` cover the whole session. Deleted files go to a trash folder.
+- **Arguments.** Mistyped arguments are coerced where the meaning is clear (for example `"3"` for an integer). Unknown or missing arguments, unknown tools (with a "did you mean"), bad JSON and refused permissions all come back as readable errors. A tool error never ends the run.
+- **Tool calls.** Calls are read from the server's `tool_calls`, from `<tool_call>` text (including fenced JSON, a missing closing tag and a trailing comma), or, for models without tool training, from Python code blocks. A call that cannot be read is answered with the exact format to use.
+- **Loops.** The same call with the same arguments, repeated, gets a note that its result will not change.
+- **Context.** Long runs are fitted to the model's context: old tool outputs are shortened first, then the oldest steps are dropped (the task always stays). A context-overflow error from the server triggers a harder fit and a retry. Outputs are clipped in the middle.
+- **Endings.** A reply cut off by the length limit is continued. At the step limit or deadline, the model gets one last request without tools to give its answer.
+- **Speed.** Calls made in one step run in parallel; writes take the workspace lock one at a time.
+- **Tracing.** Every event goes to a callback and, optionally, to a JSONL trace.
 
-- **Native calls.** With a vLLM server started as `--chat-template chat_template.jinja --enable-auto-tool-choice --tool-call-parser hermes` ([epode-inference](https://github.com/epode-lab/epode-inference)), calls arrive as `tool_calls`.
-- **Calls written as text.** `<tool_call>{"name": …, "arguments": …}</tool_call>` blocks in the reply are parsed directly.
-- **Code-block mode** (`run_code_blocks=True`, the default). When a reply has no call but contains a `python` block, the block is run as a `python` call and the output goes back to the model. Each distinct block runs once.
-- **Leaving out the tool list** (`send_schemas=False`). Tool signatures are not sent at all; the model is told in the task that Python blocks will be run. This is the mode that works with the current chat model (see below).
+**Multi-agent.** In team mode the lead agent gets a `delegate` tool. Each call starts a helper with a fresh context in the same workspace and returns its report and the files it changed. Delegate calls made together run at the same time. Helpers cannot delegate further. Concurrent edits are safe: each one is atomic and applies only if its exact text is still there.
 
-Tool errors (unknown tool, bad JSON, a missing argument, an exception) go back to the model as text and never stop the loop. When the step limit is reached, the model gets one last request without tools.
+**Model profiles** cover where the system prompt goes, whether tool signatures are sent, stop tokens, context length and reply budget:
 
-## Results with the Odyssey chat model
+| profile | for |
+|---|---|
+| `native` | any model with tool calling |
+| `qwen`, `qwen-think` | Qwen3.x served by vLLM with `--tool-call-parser qwen3_coder` |
+| `epode` | Epode chat models after agent training (native calls through the Epode chat template, end tokens 9 0 4) |
+| `odyssey-r003` | the current Odyssey chat model, which has no agent training: no system prompt, no tool list, Python code blocks |
 
-Model: Odyssey r003, served by vLLM at BF16, greedy decoding.
+## Task environments
 
-**Tool use on the full GSM8K test set (1,319 problems)**, `evals/agent_gsm8k.py`:
+`epode_agent.envs` has 10 task families. Each one generates tasks from a seed and checks the result mechanically:
 
-| setting | accuracy | runs with a tool call |
+| family | the agent must | checked by |
 |---|---|---|
-| direct answer, no tools | 57.3 | – |
-| tool list in the request, no system prompt | 14.8 | 0.0 |
-| tool list + default system prompt | 13.5 | 0.0 |
-| no tool list, Python hint in the task (code-block mode) | **51.8** | 98.9 (1.01 calls per run, 0 malformed) |
+| `config_edit` | change several JSON settings, keep the rest | parsed JSON equals the target |
+| `ini_edit` | change and add INI sections | parsed sections equal the target |
+| `code_fix` | find and fix one or two bugs so the tests pass, tests untouched | test file unchanged, hidden tests pass |
+| `rename_symbol` | rename a function across a package and its notes | no old name left, the program prints the right output |
+| `doc_edit` | edit a README: version, table cell, a new section in the right place | section order, contents, other sections unchanged |
+| `data_answer` | compute from a CSV and write the answer file | exact values |
+| `find_fact` | follow imports to the value actually used (decoys exist) | the number in the answer |
+| `write_function` | implement a function from a description and add a test | hidden tests pass, own test passes |
+| `multi_part` | three independent file changes plus a change log | every file and log line |
+| `no_tool` | answer a plain question without touching the workspace | answer and unchanged workspace |
 
-**Function calling on BFCL v3** (single-turn AST categories, all 1,240 items, `epode-eval --tasks bfcl --full`):
+The tests check every checker on many seeds: the untouched workspace must fail and the reference solution must pass.
 
-| | overall | simple | multiple | parallel | parallel multiple | irrelevance |
+`epode-agent bench` runs a suite in parallel, one temporary workspace per task. It reports the pass rate per family, steps, calls, tool errors, unreadable calls and time, and saves every trajectory as a training row (OpenAI messages + tools) together with the checker's verdict. Evaluation uses seeds from 0 and training uses seeds from 100,000, so the two never overlap.
+
+### Results
+
+Evaluation seeds 0–19 of every family, greedy decoding, served by vLLM on one GPU:
+
+| model | profile | pass rate (10 × 20 tasks) | team mode (3 × 20) | tool errors per task | unreadable calls per task | time |
 |---|---|---|---|---|---|---|
-| r003 | 23.5 | 37.0 | 31.0 | 12.0 | 14.0 | 92.5 |
+| Qwen3.6-35B-A3B (FP8, thinking off) | `qwen` | **99.5%** | **100%** | 0.08 | 0 | 67 s |
+| Odyssey chat r003 (no agent training) | `epode` | 11.0% | – | 1.23 | 1.92 | 219 s |
+| Odyssey chat r003 | `odyssey-r003` | 10.0% | – | 0.93 | 0.10 | 100 s |
 
-### What this shows
+The harness reported no errors of its own in any run. The one failure of the strong model was an INI edit it got wrong.
 
-- **The chat model is not yet trained for tool use.** When a tool list or a system prompt is present, it usually answers with a bare number and skips its reasoning. GSM8K drops from 57 to about 14, and the model almost never emits a call.
-- **Code-block mode works with no extra training.** Given a one-line hint, the model writes a short program for 99% of problems; the runtime runs it and the model answers from the output, reaching 51.8. That is still 5.5 points below its own step-by-step answers. Its programs follow the wording too literally, for example dropping a cost that the text mentions only once.
-- **Data comes next.** The model needs tool-call trajectories (native `<tool_call>` format, results and final answers) and system-prompt rows in its post-training mix.
+r003 passes only `no_tool` (100%) and one `find_fact` task. Every task that needs a file changed fails. In three of four runs it answers before looking at anything, writes tool results itself instead of calling a tool, uses placeholder paths such as `path/to/file.txt`, and repeats failing calls. The harness now catches the invented tool results, but the behaviour itself has to be trained. The next step is agent post-training: [docs/ROADMAP.md](docs/ROADMAP.md).
+
+### Training data from the environments
+
+```bash
+epode-agent bench --url URL --model teacher --profile qwen --n 300 --seed0 100000 --out runs/train   # training seeds only
+python scripts/build_sft.py runs/train/trajectories.jsonl agent_sft.jsonl
+```
+
+`build_sft.py` keeps runs that passed and ended with an answer, drops unreadable calls and exact duplicates, and writes rows in the layout of the Epode tool renderer. Each row offers the compact core tools the `epode` profile serves. 3,000 teacher runs gave 2,463 rows: 2,209 tokens median and 3,472 at most, so every row fits Odyssey's 4K context, with 1.26M supervised tokens.
 
 ## Tests
 
 ```bash
-pip install pytest -e .
+pip install pytest -e ".[docx]"
 pytest -q
 ```
 
-The tests drive the loop with a scripted model and exercise every tool on CPU. No server is needed.
+50 tests, CPU only, no server. Scripted models drive the loop, parallel calls, recovery, context fitting, delegation and the command line. Every tool and every task checker is exercised.
 
 ## Licence
 

@@ -28,7 +28,7 @@ jobs:
         run: python -m compileall -q .
 
   test:
-    # The agent loop with a scripted model and every built-in tool, on CPU (no server).
+    # The agent loop, recovery, context fitting, delegation, CLI, every tool and every task checker, on CPU (no server).
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -40,5 +40,5 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install "pytest>=8" -e .
+      - run: python -m pip install "pytest>=8" -e ".[docx]"
       - run: python -m pytest -q tests

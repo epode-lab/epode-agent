@@ -1,14 +1,17 @@
 [project]
 name = "epode-agent"
-version = "0.1.0"
+version = "0.2.0"
 description = "Agent runtime for Epode chat models: tool calling over an OpenAI-compatible server, with sandboxed Python, a calculator and read-only workspace tools"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 authors = [{name = "Yin Li"}]
 dependencies = ["requests>=2.28"]
 
+[project.optional-dependencies]
+docx = ["python-docx>=1.1"]
+
 [project.scripts]
-epode-agent = "epode_agent.__main__:main"
+epode-agent = "epode_agent.cli:main"
 
 [tool.ruff]
 line-length = 160
@@ -16,10 +19,11 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B"]
+ignore = ["B905"]   # zip(strict=) is 3.10+; the tests also run on 3.9
 
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["epode_agent"]
+packages = ["epode_agent", "epode_agent.tools", "epode_agent.envs"]

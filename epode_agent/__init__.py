@@ -1,7 +1,32 @@
-"""epode_agent: a small, dependency-light agent runtime for Epode chat models (tool calling over an OpenAI-compatible server)."""
-from .agent import Agent, ChatClient, parse_calls, strip_calls
-from .tools import Tool, Toolbox, calculator, default_toolbox, make_files, make_python, tool
+"""epode_agent: agent harness for Epode chat models and any OpenAI-compatible model.
 
-__all__ = ["Agent", "ChatClient", "parse_calls", "strip_calls", "Tool", "Toolbox", "tool", "calculator", "make_python", "make_files",
-           "default_toolbox"]
-__version__ = "0.1.0"
+Agent (tool-calling loop with context fitting, parallel calls and recovery), Team (lead + parallel helper agents), workspace file and
+document tools with a change journal, shell / Python / calculator / web tools, model profiles, verifiable task environments and a bench
+runner, and export of runs as training rows."""
+from .agent import SYSTEM, Agent, Event, RunResult, estimate_tokens, parse_calls, strip_calls
+from .client import PROFILES, ChatClient, ContextOverflow, ModelError, Profile, ScriptedModel
+from .export import to_row, write_rows
+from .multi import Team, make_delegate
+from .tools import (
+                    READ_ONLY,
+                    Policy,
+                    Tool,
+                    Toolbox,
+                    ToolResult,
+                    Workspace,
+                    calculator,
+                    default_toolbox,
+                    doc_tools,
+                    make_fetch,
+                    make_files,
+                    make_notes,
+                    make_python,
+                    make_shell,
+                    tool,
+)
+
+__all__ = ["SYSTEM", "Agent", "Event", "RunResult", "estimate_tokens", "parse_calls", "strip_calls", "PROFILES", "ChatClient",
+           "ContextOverflow", "ModelError", "Profile", "ScriptedModel", "to_row", "write_rows", "Team", "make_delegate", "READ_ONLY",
+           "Policy", "Tool", "Toolbox", "ToolResult", "Workspace", "calculator", "default_toolbox", "doc_tools", "make_fetch",
+           "make_files", "make_notes", "make_python", "make_shell", "tool"]
+__version__ = "0.2.0"
