@@ -23,3 +23,8 @@ jobs:
       install: python -m pip install "pytest>=8" -e ".[docx]"
       check-imports: docx
       version-command: python -c "exec(open('epode_agent/_version.py').read()); print(__version__)"
+
+  # One tool call across the inference server, the agent harness and the evaluation backend, and the written files against the
+  # specifications; this repository at this commit, the others at main.
+  integration:
+    uses: epode-lab/.github/.github/workflows/integration.yml@main
