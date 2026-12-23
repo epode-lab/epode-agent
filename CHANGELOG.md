@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (not yet released)
+## 0.4.0 (2026-12-24)
 
 Changes that alter what a run does:
 
