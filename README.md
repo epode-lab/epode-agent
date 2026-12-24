@@ -32,7 +32,7 @@ Team(client, tools).run("Three independent edits ... then summarise")   # a lead
 From a release wheel, with one command (Python 3.10 to 3.12; the releases list the wheel of each version with its `SHA256SUMS`):
 
 ```bash
-pip install https://github.com/epode-lab/epode-agent/releases/download/v0.4.0/epode_agent-0.4.0-py3-none-any.whl
+pip install https://github.com/epode-lab/epode-agent/releases/download/v0.5.0/epode_agent-0.5.0-py3-none-any.whl
 ```
 
 Word documents need the `[docx]` extra.

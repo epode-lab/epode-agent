@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-25)
 
 - Every tool call checks the deadline when it is about to start: a call due after it is not run (an error result says so),
   also within one reply.
