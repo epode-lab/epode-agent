@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+Correctness (with tests):
+
+- **The deadline bounds the run.** `ChatClient(...)(..., deadline=t)` cuts each attempt's timeout to the time left and starts no
+  retry after it. The agent passes its deadline to every model request, starts no tool after it, and asks for the answer with one
+  last request of at most `final_answer_s` (60 s). Before this, the deadline was checked only between steps, so one request with
+  retries could run for 600 s x 5.
+
+- `epode-agent --tools NAMES` keeps only the named tools, out of the enabled kinds; naming a tool that is not enabled is an
+  error. `--system TEXT|@FILE` replaces the default system prompt.
+- Packaging: README as the long description, SPDX licence, classifiers for Python 3.10–3.12, project URLs, bounded
+  dependencies, and a `[dev]` extra. CI installs the built wheel alone and uses it on 3.10, 3.11 and 3.12. On a tag, the release
+  files and `SHA256SUMS` are attached to the GitHub release.
+
 ## 0.4.0 (2026-12-24)
 
 Changes that alter what a run does:

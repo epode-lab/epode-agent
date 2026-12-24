@@ -58,6 +58,10 @@ PROFILES = {
 }
 
 
+class DeadlineExceeded(TimeoutError):
+    """The run's deadline passed while a model request was waiting or due."""
+
+
 class ChatClient:
     """POST /chat/completions with retries. Thread-safe; `usage` sums the token counts the server reports."""
 
@@ -72,7 +76,9 @@ class ChatClient:
         self._lock = threading.Lock()
         self.session = requests.Session()
 
-    def __call__(self, messages, tools=None, max_tokens=None, temperature=None):
+    def __call__(self, messages, tools=None, max_tokens=None, temperature=None, deadline=None):
+        """One chat completion. deadline: a time.time() value after which no request is started or waited for: each attempt's
+        timeout is cut to the time left, and no retry starts once it has passed (the last error is raised)."""
         body = dict(model=self.model, messages=messages, temperature=self.temperature if temperature is None else temperature,
                     max_tokens=max_tokens or self.max_tokens, **self.extra)
         if tools:
@@ -84,8 +90,14 @@ class ChatClient:
         h = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         last = None
         for attempt in range(self.retries + 1):
+            timeout = self.timeout
+            if deadline is not None:
+                left = deadline - time.time()
+                if left <= 0:
+                    raise last or DeadlineExceeded("the deadline passed before the request was sent")
+                timeout = min(timeout, left)
             try:
-                r = self.session.post(self.url + "/chat/completions", json=body, headers=h, timeout=self.timeout)
+                r = self.session.post(self.url + "/chat/completions", json=body, headers=h, timeout=timeout)
             except requests.RequestException as e:          # connection refused, reset, time-out: retry
                 last = e
             else:
@@ -107,7 +119,10 @@ class ChatClient:
                     raise ModelError(f"HTTP {r.status_code}: {text}")
                 last = ModelError(f"HTTP {r.status_code}: {text}")      # 429 / 5xx: retry
             if attempt < self.retries:
-                time.sleep(min(30, 1.5 * 2 ** attempt) * (0.75 + 0.5 * random.random()))
+                pause = min(30, 1.5 * 2 ** attempt) * (0.75 + 0.5 * random.random())
+                if deadline is not None and time.time() + pause >= deadline:
+                    break                                   # no time left for another attempt
+                time.sleep(pause)
         raise last
 
     def stats(self):

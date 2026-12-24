@@ -13,8 +13,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# Lint, compile check, CPU tests on Python 3.10 and 3.12, and on a release tag the tag-equals-version check: the workflow shared by
-# the Epode repositories (https://github.com/epode-lab/.github/blob/main/.github/workflows/python-ci.yml).
+# Lint, compile check, CPU tests on Python 3.10 and 3.12, the wheel installed alone on Python 3.10-3.12, and on a release tag the
+# tag-equals-version check, then the release files with SHA256SUMS on the GitHub release: the workflows shared by the Epode
+# repositories (https://github.com/epode-lab/.github/tree/main/.github/workflows).
 jobs:
   ci:
     # The agent loop, recovery, context fitting, delegation, CLI, permissions, every tool and every task checker, on CPU (no server).
@@ -23,8 +24,19 @@ jobs:
       install: python -m pip install "pytest>=8" -e ".[docx]"
       check-imports: docx
       version-command: python -c "exec(open('epode_agent/_version.py').read()); print(__version__)"
+      package-smoke: epode-agent --help > /dev/null && python -c "import epode_agent; print(epode_agent.__version__)"
 
-  # One tool call across the inference server, the agent harness and the evaluation backend, and the written files against the
-  # specifications; this repository at this commit, the others at main.
+  # The five code repositories together (this one at this commit, the others at main): one tool call across server, agent harness
+  # and evaluation backend, the written files against the specifications, Tiny Epode twice and its quick start as written.
   integration:
     uses: epode-lab/.github/.github/workflows/integration.yml@main
+
+  # On a tag vX.Y.Z, after CI: the release files and SHA256SUMS attached to the GitHub release of the tag (no package index).
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ci]
+    permissions:
+      contents: write
+    uses: epode-lab/.github/.github/workflows/release.yml@main
+    with:
+      package-smoke: epode-agent --help > /dev/null && python -c "import epode_agent; print(epode_agent.__version__)"

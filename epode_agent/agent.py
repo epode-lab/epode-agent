@@ -3,6 +3,8 @@
 Each step the model sees the conversation (fitted to its context window) and either answers or calls tools. Calls of one step run in
 parallel (writes one at a time), every result goes back as a `tool` message, and the loop ends when the model answers without a call,
 when the step limit or the deadline is reached (one last request without tools asks for the answer), or on an unrecoverable error.
+The deadline bounds the model requests (each one's timeout and retries are cut to the time left, if the client takes a deadline)
+and no tool is started after it; a tool that is already running ends by its own timeout. The last request gets final_answer_s.
 
 What keeps runs from going wrong:
   * calls are read from the server's `tool_calls`, from `<tool_call>{...}</tool_call>` text, or (profile permitting) from ```python
@@ -17,6 +19,7 @@ What keeps runs from going wrong:
 from __future__ import annotations
 
 import concurrent.futures as cf
+import inspect
 import json
 import re
 import threading
@@ -151,6 +154,12 @@ class Agent:
         ts = self.profile.toolset
         self.toolbox = toolbox.subset(names=[n for n in toolbox.names() if n in ts or toolbox.tools[n].kind == "agent"]) if ts else toolbox
         self.max_steps, self.max_parallel, self.max_repeat, self.deadline_s = max_steps, max_parallel, max_repeat, deadline_s
+        self.final_answer_s = 60.0          # after the deadline: the time the last request (asking for the answer) may take
+        try:
+            params = inspect.signature(model).parameters
+            self._takes_deadline = "deadline" in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            self._takes_deadline = False
         self.on_event, self.trace_path = on_event, trace
         self.code_blocks = self.profile.code_blocks if run_code_blocks is None else run_code_blocks
         self.send_schemas = self.profile.send_schemas if send_schemas is None else send_schemas
@@ -210,13 +219,15 @@ class Agent:
                     m["content"] = m["content"][:500] + "\n... [shortened]"
         return out, f"removed {dropped} old step(s)"
 
-    def _request(self, messages, step, tools):
+    def _request(self, messages, step, tools, deadline=None):
         budget = self._budget()
         for _ in range(3):
             fitted, how = self._fit(messages, budget)
             if how:
                 self._emit("fit", step, how=how, tokens=estimate_tokens(fitted), budget=budget)
             try:
+                if deadline is not None and self._takes_deadline:
+                    return self.model(fitted, tools=tools, deadline=deadline)
                 return self.model(fitted, tools=tools)
             except ContextOverflow:
                 budget = int(budget * 0.6)
@@ -274,11 +285,18 @@ class Agent:
         u0 = dict(getattr(self.model, "usage", {}) or {})
         step = 0
         try:
+            dl = t0 + self.deadline_s if self.deadline_s else None
             for step in range(1, self.max_steps + 1):
-                if self.deadline_s and time.time() - t0 > self.deadline_s:
+                if dl is not None and time.time() >= dl:
                     stopped = "deadline"
                     break
-                msg = self._request(messages, step, tools)
+                try:
+                    msg = self._request(messages, step, tools, dl)
+                except Exception:
+                    if dl is not None and time.time() >= dl:          # the request ran into the deadline: stop, then ask for the answer
+                        stopped = "deadline"
+                        break
+                    raise
                 text = msg.get("content") or ""
                 calls, problem = parse_calls(msg, self.code_blocks and "python" in self.toolbox)
                 self._emit("reply", step, text=text, calls=len(calls), finish=msg.get("finish_reason"))
@@ -308,6 +326,10 @@ class Agent:
                                  "tool_calls": [{"id": i, "type": "function",
                                                  "function": {"name": n, "arguments": a if isinstance(a, str) else
                                                               json.dumps(a, ensure_ascii=False)}} for i, n, a in calls]})
+                if dl is not None and time.time() >= dl:          # no tool is started after the deadline
+                    messages.pop()
+                    stopped = "deadline"
+                    break
                 for (cid, name, _), r in zip(calls, self._run_calls(calls, step, counts)):
                     n_calls += 1
                     tool_err += not r.ok
@@ -315,7 +337,7 @@ class Agent:
             if stopped != "answer":
                 messages.append({"role": "user", "content": "Stop using tools now and give your final answer: what you did, what is left, "
                                                             "and the result."})
-                msg = self._request(messages, step, None)
+                msg = self._request(messages, step, None, None if dl is None else max(time.time(), dl) + self.final_answer_s)
                 answer = strip_calls(msg.get("content"))
                 messages.append({"role": "assistant", "content": answer})
         except Exception as e:      # the run ends; its record is kept

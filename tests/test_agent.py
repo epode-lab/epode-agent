@@ -3,6 +3,8 @@ import json
 import threading
 import time
 
+import pytest
+
 from epode_agent import (
     Agent,
     ContextOverflow,
@@ -295,3 +297,19 @@ def test_bench_reports_runs_lost_to_the_server(tmp_path):
     assert rep["complete"] is False and rep["overall"]["run_errors"] == 2 and rep["overall"]["passed"] == 0
     ok = run_bench(tasks, lambda tb, task: Agent(ScriptedModel(["(no answer)"]), tb), workers=2, progress=False)
     assert ok["complete"] is True and ok["overall"]["run_errors"] == 0
+
+
+def test_cli_tools_subset_and_system_prompt(tmp_path, monkeypatch, capsys):
+    """--tools keeps only the named tools (an unknown or disabled one is an error); --system replaces the system prompt, also
+    from a file with @FILE."""
+    from epode_agent import cli
+    m = ScriptedModel([calls(("calculator", {"expression": "23*47"})), "1081"])
+    monkeypatch.setattr(cli, "_client", lambda a: m)
+    (tmp_path / "sys.txt").write_text("Use the calculator.")
+    rc = cli.main(["What is 23*47?", "--tools", "calculator", "--system", "@" + str(tmp_path / "sys.txt"), "--quiet"])
+    assert rc == 0 and "1081" in capsys.readouterr().out
+    messages, tools = m.seen[0][0], m.seen[0][1]
+    assert [t["function"]["name"] for t in tools] == ["calculator"]
+    assert messages[0] == {"role": "system", "content": "Use the calculator."}
+    with pytest.raises(SystemExit):
+        cli.main(["x", "--tools", "write_file", "--quiet"])                # a write tool is not enabled without --allow write

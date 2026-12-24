@@ -9,6 +9,7 @@ epode-agent "Fix the failing tests" --workspace ./myproject --allow read,write,e
 epode-agent -i --workspace ./notes --allow read,write,exec --confirm write,exec     # interactive; asks before each write or command
 epode-agent "Update the three service configs and write CHANGES.md" --workspace ./deploy --allow read,write --team
 epode-agent bench --n 20 --out results/my_model                  # the verifiable task suite
+epode-agent "What is 23*47?" --tools calculator --system "Use the calculator, then answer."   # only some tools, own system prompt
 ```
 
 By default the agent can only read: list, read and search the workspace, and calculate. Changing files needs `--allow read,write`;
@@ -25,6 +26,18 @@ print(result.answer, result.changed_files)
 print(tools.workspace.diff())                          # every change as a unified diff; tools.workspace.undo() reverts
 Team(client, tools).run("Three independent edits ... then summarise")   # a lead agent delegating to parallel helpers
 ```
+
+## Install
+
+From a release wheel, with one command (Python 3.10 to 3.12; the releases list the wheel of each version with its `SHA256SUMS`):
+
+```bash
+pip install https://github.com/epode-lab/epode-agent/releases/download/v0.4.0/epode_agent-0.4.0-py3-none-any.whl
+```
+
+Word documents need the `[docx]` extra.
+For development, from a checkout: `pip install -e ".[docx,dev]"`. To try it without a GPU or private weights, [Tiny Epode](https://github.com/epode-lab/epode/blob/main/tiny/README.md)
+trains a small Epode model on a CPU in a few minutes and runs this package against it.
 
 ## What the harness does
 

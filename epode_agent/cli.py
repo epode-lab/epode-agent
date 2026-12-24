@@ -16,7 +16,7 @@ import json
 import os
 import sys
 
-from .agent import Agent
+from .agent import SYSTEM, Agent
 from .client import PROFILES, ChatClient
 from .multi import Team
 from .tools import KINDS, default_toolbox
@@ -73,6 +73,8 @@ def main(argv=None):
     ap.add_argument("--workspace", default=None, help="folder the agent works in (file, document and shell tools)")
     ap.add_argument("--allow", default="read", help="enabled tool kinds, comma-separated: read (default), write, exec, net")
     ap.add_argument("--confirm", default="", help="tool kinds that need a yes before each call, e.g. write,exec")
+    ap.add_argument("--tools", default=None, help="only these tools (comma-separated names, e.g. calculator), out of the enabled kinds")
+    ap.add_argument("--system", default=None, help="system prompt instead of the default one (text, or @FILE)")
     ap.add_argument("--web", action="store_true", help="add the fetch_url tool (kind net; also add net to --allow)")
     ap.add_argument("--trace", default=None, help="append every event to this JSONL file")
     ap.add_argument("--diff", action="store_true", help="print the diff of all workspace changes at the end")
@@ -87,6 +89,19 @@ def main(argv=None):
     if bad:
         ap.error(f"unknown tool kind(s) {', '.join(bad)}; the kinds are {', '.join(KINDS)}")
     tb = default_toolbox(a.workspace, allow=allow, web=a.web, confirm=confirm, ask=_ask)
+    if a.tools:
+        names = [x.strip() for x in a.tools.split(",") if x.strip()]
+        unknown = [n for n in names if n not in tb]
+        if unknown:
+            ap.error(f"tool(s) {', '.join(unknown)} not among the enabled tools ({', '.join(tb.names())})")
+        tb = tb.subset(names=names)
+    system = SYSTEM
+    if a.system is not None:
+        if a.system.startswith("@"):
+            with open(a.system[1:], encoding="utf-8") as f:
+                system = f.read()
+        else:
+            system = a.system
     if not a.quiet:
         off = [k for k in ("write", "exec") if k not in allow]
         note = f"; {' and '.join(off)} tools are off (enable with --allow {','.join(('read',) + tuple(off))})" if off else ""
@@ -99,7 +114,7 @@ def main(argv=None):
     def make():
         if a.team:
             return Team(client, tb, on_event=show, trace=a.trace, lead_steps=a.steps).lead()
-        return Agent(client, tb, max_steps=a.steps, on_event=show, trace=a.trace)
+        return Agent(client, tb, system=system, max_steps=a.steps, on_event=show, trace=a.trace)
 
     if not a.interactive:
         r = make().run(a.task)
