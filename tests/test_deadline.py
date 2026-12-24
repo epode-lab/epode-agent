@@ -83,3 +83,36 @@ def test_no_tool_starts_after_the_deadline():
     tb.call = lambda name, args: (ran.append(name), real(name, args))[1]
     r = Agent(CallsAfterTheDeadline(0.3), tb, deadline_s=0.1).run("What is 2+2?")
     assert r.stopped == "deadline" and ran == [] and r.calls == 0
+
+
+class TwoSlowCalls:
+    """One reply with two tool calls; the tools themselves take longer than the deadline."""
+
+    def __call__(self, messages, tools=None, deadline=None):
+        if tools and not any(m["role"] == "tool" for m in messages):
+            return {"content": "", "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "slow", "arguments": "{}"}}
+                                                  for i in range(2)]}
+        return {"content": "done", "finish_reason": "stop"}
+
+
+def test_a_tool_is_not_started_after_the_deadline_even_within_one_reply():
+    from epode_agent.tools.base import Tool
+    started = []
+
+    def slow():
+        started.append(time.time())
+        time.sleep(0.25)
+        return "ok"
+    tb = Toolbox([Tool(fn=slow, name="slow", description="takes a while", params={}, kind="read")])
+    t0 = time.time()
+    r = Agent(TwoSlowCalls(), tb, deadline_s=0.1, max_parallel=1).run("go")
+    assert len(started) == 1 and r.stopped == "deadline"                 # the second call was due after the deadline
+    tool_msgs = [m for m in r.messages if m["role"] == "tool"]
+    assert any("not run" in m["content"] for m in tool_msgs) and time.time() - t0 < 1.5
+
+
+def test_a_reply_cut_by_the_token_limit_is_not_a_finished_answer():
+    from epode_agent import ScriptedModel
+    m = ScriptedModel([{"content": "partial", "finish_reason": "length"}])
+    r = Agent(m, Toolbox([calculator]), max_steps=1).run("explain")
+    assert r.stopped == "truncated" and not r.ok() and r.answer == "partial"

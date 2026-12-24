@@ -56,7 +56,7 @@ class Event:
 @dataclass
 class RunResult:
     answer: str
-    stopped: str        # answer | step_limit | deadline | error
+    stopped: str        # answer | truncated (the last reply was cut by the token limit) | step_limit | deadline | error
     steps: int
     calls: int
     tool_errors: int
@@ -250,11 +250,16 @@ class Agent:
             msgs.append({"role": "user", "content": task + hint})
         return msgs
 
-    def _run_calls(self, calls, step, counts):
+    def _run_calls(self, calls, step, counts, deadline=None):
+        """Run the calls of one reply (in parallel up to max_parallel). Each call checks the deadline when it is about to start: one
+        that would start after it is not run and returns an error result instead."""
         lock = threading.Lock()
 
         def one(c):
             cid, name, args = c
+            if deadline is not None and time.time() >= deadline:
+                self._emit("call", step, id=cid, name=name, arguments=args, skipped="deadline")
+                return ToolResult(name, args, "error: not run, the run's deadline had passed", False)
             key = name + (args if isinstance(args, str) else json.dumps(args, sort_keys=True, default=str))
             with lock:
                 counts[key] = counts.get(key, 0) + 1
@@ -319,7 +324,8 @@ class Agent:
                         messages.append({"role": "user", "content": "Your reply was cut off by the length limit. Continue from where it "
                                                                     "stopped; if you were writing a large file, write it in parts."})
                         continue
-                    answer, stopped = strip_calls(text), "answer"
+                    # a reply cut by the token limit at the last step is not a finished answer
+                    answer, stopped = strip_calls(text), ("truncated" if msg.get("finish_reason") == "length" else "answer")
                     messages.append({"role": "assistant", "content": answer})
                     break
                 messages.append({"role": "assistant", "content": strip_calls(text),
@@ -330,11 +336,11 @@ class Agent:
                     messages.pop()
                     stopped = "deadline"
                     break
-                for (cid, name, _), r in zip(calls, self._run_calls(calls, step, counts)):
+                for (cid, name, _), r in zip(calls, self._run_calls(calls, step, counts, dl)):
                     n_calls += 1
                     tool_err += not r.ok
                     messages.append({"role": "tool", "tool_call_id": cid, "name": name, "content": r.text})
-            if stopped != "answer":
+            if stopped not in ("answer", "truncated"):
                 messages.append({"role": "user", "content": "Stop using tools now and give your final answer: what you did, what is left, "
                                                             "and the result."})
                 msg = self._request(messages, step, None, None if dl is None else max(time.time(), dl) + self.final_answer_s)

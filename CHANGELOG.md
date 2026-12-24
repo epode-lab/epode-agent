@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Every tool call checks the deadline when it is about to start: a call due after it is not run (an error result says so),
+  also within one reply.
+- `stopped: "truncated"`: a last reply cut by the token limit is not a finished answer (`ok()` is false). It used to count
+  as "answer".
+
 Correctness (with tests):
 
 - **The deadline bounds the run.** `ChatClient(...)(..., deadline=t)` cuts each attempt's timeout to the time left and starts no
